@@ -125,24 +125,53 @@ When `--format pdf` is requested:
 ### 3. Interactive Search & Case Viewer (`tui` / `interactive` / `i`)
 
 ```bash
-# Start guided interactive search
+# Start guided interactive hub (Name, Case #, Recent Searches, Bookmarks, Saved Exports)
 nmcourts tui
 
-# Launch pre-seeded with a search query
-nmcourts tui --last "Jaramillo" --first "Amadeo" --county bernalillo
+# Launch pre-seeded with a search query (accepts the same filters as `search`)
+nmcourts tui --last "Jaramillo" --first "Amadeo" --county bernalillo --court-type D --category CR
 
-# Use numbered terminal picker instead of fzf
+# Open a single docket directly in the interactive viewer
+nmcourts docket "D-202-CR-202500655" -i
+
+# Use paged numbered terminal picker instead of fzf
 nmcourts tui --no-fzf
 ```
+
+Interactive highlights (zero extra dependencies; Termux portrait-friendly):
+* **Adaptive Layout:** Scales columns and paging to terminal width/height; respects `NO_COLOR` and writes all UI/prompts to `stderr`.
+* **Results Browser:** Client-side filtering, sorting (date, case #, court, title), on-demand portal pagination (`[m]` / `Ctrl-L`), and batch export of visible results.
+* **Persistent History & Bookmarks:** Re-run recent searches and star cases locally (`~/.cache/nmcourts/history.json`, `bookmarks.json`).
+* **Session Docket Cache:** Re-opening a viewed case in the same session is instant (press `r` to refresh from the portal).
+* **Optional Tool Integration:** Automatically uses `fzf` (with keybindings), `bat`/`batcat` (or `less`), `termux-clipboard-set` / `pbcopy` / `wl-copy` / `xclip`, and `termux-open` / `termux-open-url` / `xdg-open` when installed.
+
+Inside the results browser (`fzf` / paged menu):
+
+| `fzf` Key | Menu Key | Action |
+| :--- | :--- | :--- |
+| `Enter` | `#` | Open selected docket |
+| `Ctrl-F` | `/` | Filter loaded results by keyword |
+| `Ctrl-S` | `s` | Sort results (date, case #, court, title) |
+| `Ctrl-L` | `m` | Load next page from portal (when available) |
+| `Ctrl-E` | `e` | Batch-export visible results |
+| `Ctrl-B` | *(from hub)* | Browse bookmarked cases |
+| `Ctrl-R` | `r` | Reset filter & sort |
+| `Ctrl-O` | `f` | Toggle `fzf` / paged numbered menu |
+| `Ctrl-N` | `b` / `n` | New search / back to hub |
+| `Esc` | `q` | Back / Quit |
 
 Inside the active case viewer:
 
 | Key | Action |
 | :--- | :--- |
 | `v` | Re-open full docket Markdown in pager (`bat` / `less`) |
-| `s` | Jump to a specific section (Case Summary, Parties, Charges, Hearings, Register of Actions) |
-| `m` / `h` / `j` | Save Markdown, Raw HTML, or JSON to `~/.cache/nmcourts/exports/` |
-| `p` | Export Print/PDF (with optional `termux-open` prompt) |
+| `s` | Jump to a specific section (`fzf` or numbered list) |
+| `/` | Keyword search across all docket sections, tables, and notes |
+| `m` / `h` / `j` / `c` | Save Markdown, Raw HTML, JSON, or Clean HTML to `~/.cache/nmcourts/exports/` |
+| `p` / `e` | Export Print/PDF (with viewer prompt) / Export any format to a custom path |
+| `k` | Toggle bookmark (with optional note) |
+| `y` / `o` | Copy case # or URL to clipboard / Open source URL in browser |
+| `r` | Refresh docket from portal (bypass session cache) |
 | `b` / `n` / `q` | Back to results / New search / Quit |
 
 ---
@@ -163,6 +192,8 @@ jq '.forms[] | {id, action, fields: [.fields[] | {tag, type, name}]}' ~/.cache/n
 All runtime state is stored under `~/.cache/nmcourts/`:
 
 * `cookies.txt` — Persisted `MozillaCookieJar` (`JSESSIONID`).
+* `history.json` — Recent interactive searches (last 20 unique queries).
+* `bookmarks.json` — Starred/bookmarked cases with optional notes.
 * `probe.json` — Latest DOM inspection dump from `nmcourts probe`.
 * `last_response.html` — Raw HTML snapshot written when `--debug-html` is passed.
 * `exports/` — Default directory for saved `.md`, `.json`, `.html`, and `.pdf` docket exports.

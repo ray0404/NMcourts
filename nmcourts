@@ -13,8 +13,10 @@ Non-interactive stdout: requested payload only | Diagnostics & prompts: stderr
 """
 
 import argparse
+import datetime
 import http.cookiejar
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -25,6 +27,11 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urljoin, urlparse
 
+try:
+    import readline  # noqa: F401 - enables line editing & history in interactive prompts
+except ImportError:
+    readline = None  # type: ignore
+
 import requests
 from bs4 import BeautifulSoup, NavigableString, Tag
 
@@ -34,6 +41,9 @@ EXPORT_DIR = CACHE_DIR / "exports"
 COOKIE_FILE = CACHE_DIR / "cookies.txt"
 PROBE_FILE = CACHE_DIR / "probe.json"
 DEBUG_HTML_FILE = CACHE_DIR / "last_response.html"
+HISTORY_FILE = CACHE_DIR / "history.json"
+BOOKMARKS_FILE = CACHE_DIR / "bookmarks.json"
+MAX_HISTORY_ITEMS = 20
 
 USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 "
@@ -977,8 +987,206 @@ def export_docket(
 
 
 # =============================================================================
-# Interactive TUI / REPL (Termux-native, optional fzf & bat)
+# Interactive TUI / REPL (Termux-native, zero extra deps, optional fzf & bat)
 # =============================================================================
+
+_ANSI_CODES = {
+    "bold": "1",
+    "dim": "2",
+    "red": "31",
+    "green": "32",
+    "yellow": "33",
+    "blue": "34",
+    "magenta": "35",
+    "cyan": "36",
+}
+
+
+class _PromptAbort(Exception):
+    """Raised when the user presses Ctrl-C or Ctrl-D at an interactive prompt."""
+
+
+def term_size() -> Tuple[int, int]:
+    sz = shutil.get_terminal_size((80, 24))
+    return sz.columns, sz.lines
+
+
+def use_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    return sys.stderr.isatty()
+
+
+def style(text: str, *names: str) -> str:
+    if not use_color() or not names:
+        return text
+    codes = [_ANSI_CODES[n] for n in names if n in _ANSI_CODES]
+    if not codes:
+        return text
+    return f"\033[{';'.join(codes)}m{text}\033[0m"
+
+
+def ui_print(msg: str = "") -> None:
+    print(msg, file=sys.stderr)
+
+
+def prompt(label: str, default: Optional[str] = None) -> str:
+    suffix = f" [{default}]" if default else ""
+    text = f"{label}{suffix}: "
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+        raw = sys.stdin.readline()
+    except KeyboardInterrupt as exc:
+        ui_print()
+        raise _PromptAbort() from exc
+    if raw == "":
+        ui_print()
+        raise _PromptAbort()
+    val = raw.strip()
+    if not val and default is not None:
+        return default
+    return val
+
+
+def confirm(label: str, default_yes: bool = False) -> bool:
+    hint = "[Y/n]" if default_yes else "[y/N]"
+    try:
+        ans = prompt(f"{label} {hint}").lower()
+    except _PromptAbort:
+        return False
+    if not ans:
+        return default_yes
+    return ans in ("y", "yes")
+
+
+def truncate(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return text[:width]
+    return text[: width - 1] + "…"
+
+
+def _load_json_file(path: pathlib.Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _save_json_file(path: pathlib.Path, data: Any) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def load_search_history() -> List[Dict[str, Any]]:
+    data = _load_json_file(HISTORY_FILE, [])
+    return data if isinstance(data, list) else []
+
+
+def record_search_history(query: Dict[str, Any], result_count: int) -> None:
+    """Persist recent interactive searches (deduplicated, newest first)."""
+    clean_q = {k: v for k, v in query.items() if v not in (None, "", 0)}
+    if not clean_q:
+        return
+    history = load_search_history()
+    history = [h for h in history if h.get("query") != clean_q]
+    history.insert(0, {
+        "query": clean_q,
+        "result_count": result_count,
+        "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+    })
+    _save_json_file(HISTORY_FILE, history[:MAX_HISTORY_ITEMS])
+
+
+def format_query_summary(query: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    if query.get("case"):
+        parts.append(f"case={query['case']}")
+    else:
+        name = query.get("party") or " ".join(
+            p for p in (query.get("last"), query.get("first"), query.get("middle")) if p
+        )
+        if name:
+            parts.append(f"name={name}")
+    for key, label in (
+        ("county", "county"),
+        ("court_type", "court"),
+        ("category", "cat"),
+        ("dob", "dob"),
+        ("year_dob", "yob"),
+        ("dl", "dl"),
+    ):
+        if query.get(key):
+            parts.append(f"{label}={query[key]}")
+    return " ".join(parts) or "(empty)"
+
+
+def load_bookmarks() -> Dict[str, Dict[str, Any]]:
+    data = _load_json_file(BOOKMARKS_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_bookmarks(bookmarks: Dict[str, Dict[str, Any]]) -> None:
+    _save_json_file(BOOKMARKS_FILE, bookmarks)
+
+
+def toggle_bookmark(record: Dict[str, Any], case_number: Optional[str] = None) -> Tuple[bool, str]:
+    cnum = (case_number or record.get("case_number") or "").strip().upper()
+    if not cnum:
+        return False, "Case has no case number to bookmark."
+    bms = load_bookmarks()
+    if cnum in bms:
+        del bms[cnum]
+        save_bookmarks(bms)
+        return False, f"Removed bookmark: {cnum}"
+    try:
+        note = prompt("Optional bookmark note (blank for none)")
+    except _PromptAbort:
+        note = ""
+    bms[cnum] = {
+        "case_number": cnum,
+        "case_title": record.get("case_title") or "",
+        "court": record.get("court") or "",
+        "filing_date": record.get("filing_date") or "",
+        "party_type": record.get("party_type") or "",
+        "docket_url": record.get("docket_url") or "",
+        "note": note,
+        "saved_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    save_bookmarks(bms)
+    return True, f"Bookmarked {cnum}"
+
+
+def copy_to_clipboard(text: str) -> Tuple[bool, str]:
+    candidates = [
+        (["termux-clipboard-set"], "termux-clipboard-set"),
+        (["pbcopy"], "pbcopy"),
+        (["wl-copy"], "wl-copy"),
+        (["xclip", "-selection", "clipboard"], "xclip"),
+        (["xsel", "--clipboard", "--input"], "xsel"),
+    ]
+    for cmd, label in candidates:
+        if shutil.which(cmd[0]):
+            res = subprocess.run(cmd, input=text, text=True, capture_output=True, check=False)
+            if res.returncode == 0:
+                return True, label
+    return False, "No clipboard utility found (on Termux: pkg install termux-api)."
+
+
+def open_external(target: str, is_url: bool = False) -> Tuple[bool, str]:
+    tools = ("termux-open-url", "termux-open", "xdg-open", "open") if is_url else ("termux-open", "xdg-open", "open")
+    for tool in tools:
+        if shutil.which(tool):
+            subprocess.run([tool, target], check=False)
+            return True, tool
+    return False, "No external opener found (on Termux: pkg install termux-tools)."
+
 
 def page_text(content: str, language: str = "md") -> None:
     bat_bin = shutil.which("bat") or shutil.which("batcat")
@@ -994,115 +1202,506 @@ def page_text(content: str, language: str = "md") -> None:
     if less_bin:
         subprocess.run([less_bin, "-R"], input=content, text=True, check=False)
         return
-    print(content)
+    ui_print(content)
 
 
-def pick_case_interactive(results: List[Dict[str, Any]], use_fzf: bool = True) -> Optional[int]:
-    if not results:
-        return None
+def format_case_row(idx: int, r: Dict[str, Any], width: int, bookmarked: bool = False) -> str:
+    star = "*" if bookmarked else " "
+    cnum = r.get("case_number", "")
+    fdate = r.get("filing_date", "")
+    court = r.get("court", "")
+    ptype = r.get("party_type", "")
+    title = r.get("case_title", "")
 
-    formatted_lines = []
-    for idx, r in enumerate(results, start=1):
-        line = (
-            f"{idx:>3} | {r.get('case_number', ''):<19} | {r.get('filing_date', ''):<10} | "
-            f"{r.get('court', ''):<24} | {r.get('party_type', ''):<10} | {r.get('case_title', '')}"
+    if width < 72:
+        # Compact layout tailored for Termux portrait screens
+        meta = f"{idx:>2}{star}{cnum:<18} {fdate}"
+        rem = width - len(meta) - 3
+        if rem >= 12 and (title or court):
+            return f"{meta} | {truncate(title or court, rem)}"
+        return truncate(meta, width)
+
+    if width < 105:
+        c_w = 18
+        fixed = 4 + 19 + 11 + c_w + 9  # idx+star + case + date + court + separators
+        t_w = max(12, width - fixed)
+        return (
+            f"{idx:>3}{star} {cnum:<19} | {fdate:<10} | "
+            f"{truncate(court, c_w):<{c_w}} | {truncate(title, t_w)}"
         )
-        formatted_lines.append(line)
 
-    if use_fzf and shutil.which("fzf"):
+    return (
+        f"{idx:>3}{star} {cnum:<19} | {fdate:<10} | "
+        f"{truncate(court, 24):<24} | {truncate(ptype, 10):<10} | {title}"
+    )
+
+
+def _parse_date_sort_key(date_str: str) -> Tuple[int, int, int]:
+    m = re.match(r"^\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*$", date_str or "")
+    if m:
+        return (int(m.group(3)), int(m.group(1)), int(m.group(2)))
+    return (0, 0, 0)
+
+
+def filter_and_sort_results(
+    results: List[Dict[str, Any]],
+    text_filter: str = "",
+    county_filter: Optional[str] = None,
+    sort_mode: str = "default",
+) -> List[Dict[str, Any]]:
+    items = list(results)
+    if county_filter:
+        items = [r for r in items if matches_county(r, county_filter)]
+    if text_filter:
+        needle = text_filter.lower()
+        items = [
+            r for r in items
+            if needle in " ".join(str(v) for k, v in r.items() if k != "docket_url").lower()
+        ]
+    if sort_mode == "date_desc":
+        items.sort(key=lambda r: _parse_date_sort_key(r.get("filing_date", "")), reverse=True)
+    elif sort_mode == "date_asc":
+        items.sort(key=lambda r: _parse_date_sort_key(r.get("filing_date", "")))
+    elif sort_mode == "case":
+        items.sort(key=lambda r: r.get("case_number", ""))
+    elif sort_mode == "court":
+        items.sort(key=lambda r: r.get("court", "").lower())
+    elif sort_mode == "title":
+        items.sort(key=lambda r: r.get("case_title", "").lower())
+    return items
+
+
+def search_docket_content(docket: Dict[str, Any], keyword: str) -> str:
+    """Case-insensitive search across all sections, key-values, tables, and notes."""
+    needle = keyword.lower().strip()
+    if not needle:
+        return ""
+    hits: List[str] = [
+        f"# Search Results for `{keyword}` in {docket.get('case_number') or docket.get('title')}",
+        "",
+    ]
+    total_hits = 0
+    for sec in docket.get("sections", []):
+        sec_lines: List[str] = []
+        for k, v in sec.get("key_values", {}).items():
+            if needle in k.lower() or needle in str(v).lower():
+                sec_lines.append(f"- **{k}:** {v}")
+                total_hits += 1
+        for tbl in sec.get("tables", []):
+            headers = tbl.get("headers", [])
+            for r in tbl.get("rows", []):
+                row_vals = list(r.values())
+                row_blob = " | ".join(str(x) for x in row_vals)
+                if needle in row_blob.lower():
+                    pairs = []
+                    for i, val in enumerate(row_vals):
+                        if val:
+                            h = headers[i] if i < len(headers) and headers[i] else f"col_{i}"
+                            pairs.append(f"{h}: {val}")
+                    sec_lines.append(f"- {' · '.join(pairs)}")
+                    total_hits += 1
+        for note in sec.get("notes", []):
+            if needle in note.lower():
+                sec_lines.append(f"> {note}")
+                total_hits += 1
+        if sec_lines:
+            hits.append(f"## {sec['heading']} ({len(sec_lines)} match(es))")
+            hits.append("")
+            hits.extend(sec_lines)
+            hits.append("")
+    if total_hits == 0:
+        hits.append(f"_No matches found for `{keyword}`._")
+    else:
+        hits.insert(2, f"Found **{total_hits}** matching item(s).")
+        hits.insert(3, "")
+    return "\n".join(hits).rstrip() + "\n"
+
+
+def _pick_sort_mode(current: str) -> str:
+    modes = [
+        ("default", "Portal order"),
+        ("date_desc", "Filing date (newest first)"),
+        ("date_asc", "Filing date (oldest first)"),
+        ("case", "Case number (A-Z)"),
+        ("court", "Court (A-Z)"),
+        ("title", "Case title (A-Z)"),
+    ]
+    ui_print("\n" + style("Sort results by:", "bold"))
+    for i, (key, label) in enumerate(modes, start=1):
+        mark = style(" (active)", "green") if key == current else ""
+        ui_print(f"  {i}. {label}{mark}")
+    try:
+        raw = prompt("Choice # (blank to cancel)")
+    except _PromptAbort:
+        return current
+    if raw.isdigit():
+        idx = int(raw) - 1
+        if 0 <= idx < len(modes):
+            return modes[idx][0]
+    return current
+
+
+def _pick_export_format(default: str = "markdown") -> Optional[str]:
+    formats = [
+        ("markdown", "Markdown (.md)"),
+        ("json", "Structured JSON (.json)"),
+        ("html", "Clean HTML (.html)"),
+        ("raw-html", "Raw HTML (.raw.html)"),
+        ("print", "Print-ready HTML (_print.html)"),
+        ("pdf", "PDF (with print HTML fallback)"),
+    ]
+    ui_print("\n" + style("Select export format:", "bold"))
+    for i, (key, label) in enumerate(formats, start=1):
+        mark = style(" (default)", "dim") if key == default else ""
+        ui_print(f"  {i}. {label}{mark}")
+    try:
+        raw = prompt("Format # (blank to cancel)")
+    except _PromptAbort:
+        return None
+    if not raw:
+        return None
+    if raw.isdigit():
+        idx = int(raw) - 1
+        if 0 <= idx < len(formats):
+            return formats[idx][0]
+    low = raw.lower()
+    if low == "md":
+        return "markdown"
+    if any(k == low for k, _ in formats):
+        return low
+    ui_print(style("Invalid format selection.", "yellow"))
+    return None
+
+
+def pick_case_interactive(
+    results: List[Dict[str, Any]],
+    use_fzf: bool = True,
+    *,
+    status_line: str = "",
+    has_next_page: bool = False,
+    bookmarks: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[str, Any]:
+    """
+    Display cases and return an action tuple:
+      ("select", index) | ("filter", None) | ("sort", None) | ("more", None) |
+      ("export", None) | ("reset", None) | ("bookmarks", None) | ("toggle_fzf", None) |
+      ("new", None) | ("quit", None) | ("back", None)
+    """
+    bms = bookmarks if bookmarks is not None else load_bookmarks()
+    width, height = term_size()
+
+    if use_fzf and shutil.which("fzf") and results:
+        lines = [
+            format_case_row(idx, r, width=max(width - 4, 48), bookmarked=(r.get("case_number", "").upper() in bms))
+            for idx, r in enumerate(results, start=1)
+        ]
+        hint = "Enter:open | ^F:filter | ^S:sort | ^E:export | ^B:bookmarks | ^N:new | ESC:back"
+        if has_next_page:
+            hint = "Enter:open | ^L:load next page | ^F:filter | ^S:sort | ^E:export | ^N:new | ESC:back"
+        header = f"{status_line}\n{hint}" if status_line else hint
         proc = subprocess.run(
             [
                 "fzf",
                 "--ansi",
-                "--height=80%",
+                "--height=85%",
                 "--layout=reverse",
                 "--border",
-                "--prompt=Select Case > ",
-                "--header=ESC/Ctrl-C to go back | Type to filter by case #, court, date, or title",
+                "--prompt=Case > ",
+                f"--header={header}",
+                "--expect=ctrl-f,ctrl-s,ctrl-l,ctrl-e,ctrl-b,ctrl-n,ctrl-r,ctrl-o",
             ],
-            input="\n".join(formatted_lines),
+            input="\n".join(lines),
             text=True,
             stdout=subprocess.PIPE,
+            stderr=None,
             check=False,
         )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return None
-        try:
-            chosen_idx = int(proc.stdout.strip().split("|", 1)[0].strip()) - 1
-            return chosen_idx
-        except ValueError:
-            return None
+        if proc.returncode != 0:
+            return ("back", None)
+        out_lines = proc.stdout.splitlines()
+        if not out_lines:
+            return ("back", None)
+        key = out_lines[0].strip()
+        key_map = {
+            "ctrl-f": "filter",
+            "ctrl-s": "sort",
+            "ctrl-l": "more",
+            "ctrl-e": "export",
+            "ctrl-b": "bookmarks",
+            "ctrl-n": "new",
+            "ctrl-r": "reset",
+            "ctrl-o": "toggle_fzf",
+        }
+        if key in key_map:
+            return (key_map[key], None)
+        if len(out_lines) < 2:
+            return ("back", None)
+        selected = out_lines[1].strip()
+        m = re.match(r"^\s*(\d+)", selected)
+        if not m:
+            return ("back", None)
+        chosen_idx = int(m.group(1)) - 1
+        if 0 <= chosen_idx < len(results):
+            return ("select", chosen_idx)
+        return ("back", None)
 
-    # Pure-stdlib numbered picker fallback
-    print("\n" + "=" * 78)
-    for line in formatted_lines:
-        print(line)
-    print("=" * 78)
-    raw = input("Enter row # to inspect (or [n]ew search, [q]uit): ").strip().lower()
-    if raw in ("q", "quit", ""):
-        return None
-    if raw in ("n", "new"):
-        return -2
-    if raw.isdigit():
-        idx = int(raw) - 1
-        if 0 <= idx < len(results):
-            return idx
-    print("Invalid selection.")
-    return -1
+    # Pure-Python paged picker (Termux portrait friendly)
+    per_page = max(5, height - 10)
+    page = 0
+    total_pages = max(1, (len(results) + per_page - 1) // per_page)
+    sep = "─" * min(width, 96)
+
+    while True:
+        ui_print("\n" + style(sep, "dim"))
+        if status_line:
+            ui_print(style(status_line, "cyan", "bold"))
+        if not results:
+            ui_print(style("  (No matching cases in current view.)", "yellow"))
+        else:
+            start = page * per_page
+            end = min(len(results), start + per_page)
+            for idx in range(start, end):
+                r = results[idx]
+                row_txt = format_case_row(
+                    idx + 1,
+                    r,
+                    width=width,
+                    bookmarked=(r.get("case_number", "").upper() in bms),
+                )
+                ui_print(row_txt)
+            if total_pages > 1:
+                ui_print(style(f"  Showing {start + 1}-{end} of {len(results)} (list page {page + 1}/{total_pages})", "dim"))
+        ui_print(style(sep, "dim"))
+
+        nav_parts = ["[#] Open"]
+        if total_pages > 1:
+            nav_parts.append("[<]/[>] Page")
+        nav_parts.extend(["[/] Filter", "[s] Sort"])
+        if has_next_page:
+            nav_parts.append("[m] More pages")
+        nav_parts.extend(["[e] Export all", "[r] Reset", "[b] Back/New", "[q] Quit"])
+        if shutil.which("fzf"):
+            nav_parts.append("[f] fzf")
+        ui_print(style("  " + "  ".join(nav_parts), "dim"))
+
+        try:
+            raw = prompt("Select").lower()
+        except _PromptAbort:
+            return ("back", None)
+
+        if raw in ("q", "quit"):
+            return ("quit", None)
+        if raw in ("n", "new", "b", "back", ""):
+            return ("new", None)
+        if raw in (">", "next") and total_pages > 1:
+            page = min(total_pages - 1, page + 1)
+            continue
+        if raw in ("<", "prev") and total_pages > 1:
+            page = max(0, page - 1)
+            continue
+        if raw in ("/", "filter"):
+            return ("filter", None)
+        if raw in ("s", "sort"):
+            return ("sort", None)
+        if raw in ("m", "more") and has_next_page:
+            return ("more", None)
+        if raw in ("e", "export"):
+            return ("export", None)
+        if raw in ("r", "reset"):
+            return ("reset", None)
+        if raw in ("f", "fzf") and shutil.which("fzf"):
+            return ("toggle_fzf", None)
+        if raw.isdigit():
+            idx = int(raw) - 1
+            if 0 <= idx < len(results):
+                return ("select", idx)
+        ui_print(style("Invalid selection.", "yellow"))
+
+
+def _save_docket_interactive(
+    session: requests.Session,
+    resp: requests.Response,
+    soup: BeautifulSoup,
+    case_num: Optional[str],
+    fmt: str,
+    delay: float,
+    ask_path: bool = False,
+    ask_open: bool = False,
+) -> None:
+    ext_map = {
+        "markdown": ".md",
+        "json": ".json",
+        "html": ".html",
+        "raw-html": ".raw.html",
+        "print": "_print.html",
+        "pdf": ".pdf",
+    }
+    stem = slugify(case_num or "docket")
+    default_out = EXPORT_DIR / f"{stem}{ext_map[fmt]}"
+    out_path = default_out
+    if ask_path:
+        try:
+            custom = prompt("Save path", default=str(default_out))
+            out_path = pathlib.Path(custom).expanduser()
+        except _PromptAbort:
+            return
+    open_after = confirm("Open file with external viewer?", default_yes=False) if ask_open else False
+    res = export_docket(session, resp, soup, case_num, fmt, output_path=out_path, delay=delay, open_after=open_after)
+    if res.get("status") == "fallback_print_html":
+        ui_print(style(f"PDF engine unavailable; saved print HTML -> {res.get('path')}", "yellow"))
+    else:
+        ui_print(style(f"Saved {fmt} -> {res.get('path')}", "green"))
 
 
 def view_docket_interactive(
     session: requests.Session,
     record: Dict[str, Any],
     delay: float,
+    docket_cache: Optional[Dict[str, Tuple[requests.Response, BeautifulSoup, Optional[str], Dict[str, Any]]]] = None,
+    use_fzf: bool = True,
 ) -> str:
     target = record.get("docket_url") or record.get("case_number")
     if not target:
-        print("Selected row has no docket_url or case_number.")
+        ui_print(style("Selected row has no docket_url or case_number.", "yellow"))
         return "back"
 
-    log(f"Fetching full docket for {record.get('case_number', target)}...")
-    resp, soup, case_num = fetch_docket_page(session, target, delay=delay)
-    docket = parse_docket_structured(soup, resp.url, case_number=case_num)
-    md_text = render_docket_markdown(docket)
+    cache_key = (record.get("case_number") or target).strip().upper()
+    from_cache = False
+    if docket_cache is not None and cache_key in docket_cache:
+        resp, soup, case_num, docket = docket_cache[cache_key]
+        from_cache = True
+    else:
+        log(f"Fetching full docket for {record.get('case_number', target)}...")
+        try:
+            resp, soup, case_num = fetch_docket_page(session, target, delay=delay)
+        except Exception as exc:
+            log(f"Failed to fetch docket: {exc}")
+            return "back"
+        docket = parse_docket_structured(soup, resp.url, case_number=case_num)
+        if docket_cache is not None:
+            docket_cache[cache_key] = (resp, soup, case_num, docket)
 
-    # Show immediately in pager on open
+    md_text = render_docket_markdown(docket)
     page_text(md_text, language="md")
 
+    width, _ = term_size()
+    sep = "─" * min(width, 78)
+
     while True:
-        print(f"\n--- Active Case: {docket.get('case_number') or record.get('case_number')} ({len(docket['sections'])} sections) ---")
-        print("[v] View full docket   [s] Jump to section   [m] Save Markdown")
-        print("[h] Save Raw HTML      [p] Export Print/PDF  [j] Save JSON")
-        print("[b] Back to results    [n] New search        [q] Quit")
-        choice = input("Action > ").strip().lower()
+        cnum = docket.get("case_number") or record.get("case_number") or "Unknown"
+        bms = load_bookmarks()
+        star = style(" ★", "yellow") if cnum.upper() in bms else ""
+        cache_tag = style(" [cached]", "dim") if from_cache else ""
+        total_tables = sum(len(s.get("tables", [])) for s in docket.get("sections", []))
+
+        ui_print("\n" + style(sep, "dim"))
+        ui_print(style(f"Active Case: {cnum}", "cyan", "bold") + star + cache_tag)
+        if record.get("case_title"):
+            ui_print(f"  {truncate(record['case_title'], max(30, width - 4))}")
+        ui_print(style(f"  {len(docket['sections'])} section(s) · {total_tables} table(s)", "dim"))
+        ui_print(style(sep, "dim"))
+        ui_print("  [v] View full docket   [s] Jump to section   [/] Search in docket")
+        ui_print("  [m] Save Markdown      [h] Save Raw HTML     [j] Save JSON")
+        ui_print("  [c] Save Clean HTML    [p] Export Print/PDF  [e] Export (custom path)")
+        ui_print("  [k] Toggle bookmark    [y] Copy case # / URL [o] Open in browser")
+        ui_print("  [r] Refresh docket     [b] Back to results   [n] New search   [q] Quit")
+        try:
+            choice = prompt("Action").lower()
+        except _PromptAbort:
+            return "back"
 
         if choice == "v":
             page_text(md_text, language="md")
         elif choice == "s":
-            for i, sec in enumerate(docket["sections"], start=1):
-                print(f"  {i}. {sec['heading']} (kv:{len(sec['key_values'])}, tables:{len(sec['tables'])})")
-            s_raw = input("Section # > ").strip()
-            if s_raw.isdigit():
-                s_idx = int(s_raw) - 1
-                if 0 <= s_idx < len(docket["sections"]):
-                    sub_docket = {**docket, "sections": [docket["sections"][s_idx]]}
-                    page_text(render_docket_markdown(sub_docket), language="md")
+            secs = docket["sections"]
+            if not secs:
+                ui_print(style("No sections parsed.", "yellow"))
+                continue
+            s_idx: Optional[int] = None
+            if use_fzf and shutil.which("fzf"):
+                s_lines = [
+                    f"{i:>2} | {sec['heading']} (kv:{len(sec['key_values'])}, tables:{len(sec['tables'])}, notes:{len(sec['notes'])})"
+                    for i, sec in enumerate(secs, start=1)
+                ]
+                proc = subprocess.run(
+                    ["fzf", "--height=60%", "--layout=reverse", "--border", "--prompt=Section > "],
+                    input="\n".join(s_lines),
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=None,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    m = re.match(r"^\s*(\d+)", proc.stdout.strip())
+                    if m:
+                        s_idx = int(m.group(1)) - 1
+            else:
+                for i, sec in enumerate(secs, start=1):
+                    ui_print(f"  {i:>2}. {sec['heading']} (kv:{len(sec['key_values'])}, tables:{len(sec['tables'])}, notes:{len(sec['notes'])})")
+                try:
+                    s_raw = prompt("Section # (blank to cancel)")
+                except _PromptAbort:
+                    continue
+                if s_raw.isdigit():
+                    s_idx = int(s_raw) - 1
+            if s_idx is not None and 0 <= s_idx < len(secs):
+                sub_docket = {**docket, "sections": [secs[s_idx]]}
+                page_text(render_docket_markdown(sub_docket), language="md")
+        elif choice == "/":
+            try:
+                kw = prompt("Search keyword in docket")
+            except _PromptAbort:
+                continue
+            if kw:
+                page_text(search_docket_content(docket, kw), language="md")
         elif choice == "m":
-            out = EXPORT_DIR / f"{slugify(docket.get('case_number') or 'docket')}.md"
-            res = export_docket(session, resp, soup, case_num, "markdown", output_path=out, delay=delay)
-            print(f"Saved Markdown -> {res['path']}")
+            _save_docket_interactive(session, resp, soup, case_num, "markdown", delay=delay)
         elif choice == "h":
-            out = EXPORT_DIR / f"{slugify(docket.get('case_number') or 'docket')}.raw.html"
-            res = export_docket(session, resp, soup, case_num, "raw-html", output_path=out, delay=delay)
-            print(f"Saved Raw HTML -> {res['path']}")
+            _save_docket_interactive(session, resp, soup, case_num, "raw-html", delay=delay)
         elif choice == "j":
-            out = EXPORT_DIR / f"{slugify(docket.get('case_number') or 'docket')}.json"
-            res = export_docket(session, resp, soup, case_num, "json", output_path=out, delay=delay)
-            print(f"Saved JSON -> {res['path']}")
+            _save_docket_interactive(session, resp, soup, case_num, "json", delay=delay)
+        elif choice == "c":
+            _save_docket_interactive(session, resp, soup, case_num, "html", delay=delay)
         elif choice == "p":
-            open_ans = input("Open in Android viewer via termux-open after export? [y/N] > ").strip().lower() == "y"
-            res = export_docket(session, resp, soup, case_num, "pdf", delay=delay, open_after=open_ans)
-            print(f"Export result ({res['status']}): {res.get('path')}")
+            _save_docket_interactive(session, resp, soup, case_num, "pdf", delay=delay, ask_open=True)
+        elif choice == "e":
+            fmt = _pick_export_format()
+            if fmt:
+                _save_docket_interactive(session, resp, soup, case_num, fmt, delay=delay, ask_path=True, ask_open=True)
+        elif choice == "k":
+            _, msg = toggle_bookmark(record, case_number=cnum)
+            ui_print(style(msg, "green"))
+        elif choice == "y":
+            try:
+                what = prompt("Copy [1] Case Number or [2] Source URL", default="1")
+            except _PromptAbort:
+                continue
+            val = resp.url if what == "2" else cnum
+            ok, info = copy_to_clipboard(val)
+            if ok:
+                ui_print(style(f"Copied via {info}: {val}", "green"))
+            else:
+                ui_print(style(info, "yellow"))
+                ui_print(f"Value: {val}")
+        elif choice == "o":
+            ok, info = open_external(resp.url, is_url=True)
+            if ok:
+                ui_print(style(f"Opened URL via {info}", "green"))
+            else:
+                ui_print(style(info, "yellow"))
+                ui_print(f"URL: {resp.url}")
+        elif choice == "r":
+            log(f"Refreshing docket for {cnum}...")
+            try:
+                resp, soup, case_num = fetch_docket_page(session, target, delay=delay)
+                docket = parse_docket_structured(soup, resp.url, case_number=case_num)
+                md_text = render_docket_markdown(docket)
+                if docket_cache is not None:
+                    docket_cache[cache_key] = (resp, soup, case_num, docket)
+                from_cache = False
+                ui_print(style("Docket refreshed.", "green"))
+            except Exception as exc:
+                log(f"Refresh failed: {exc}")
         elif choice == "b":
             return "back"
         elif choice == "n":
@@ -1111,80 +1710,433 @@ def view_docket_interactive(
             return "quit"
 
 
+def _batch_export_interactive(
+    session: requests.Session,
+    records: List[Dict[str, Any]],
+    delay: float,
+) -> None:
+    if not records:
+        ui_print(style("No records to export.", "yellow"))
+        return
+    fmt = _pick_export_format()
+    if not fmt:
+        return
+    try:
+        out_dir_str = prompt("Output directory", default=str(EXPORT_DIR))
+    except _PromptAbort:
+        return
+    out_dir = pathlib.Path(out_dir_str).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not confirm(f"Fetch and export {len(records)} docket(s) as {fmt} to {out_dir}?", default_yes=False):
+        return
+
+    ext_map = {
+        "json": ".json",
+        "markdown": ".md",
+        "html": ".html",
+        "raw-html": ".raw.html",
+        "print": ".print.html",
+        "pdf": ".pdf",
+    }
+    ext = ext_map[fmt]
+    ok_count = 0
+    for i, r in enumerate(records, start=1):
+        target = r.get("docket_url") or r.get("case_number")
+        if not target:
+            continue
+        label = r.get("case_number") or target
+        log(f"[{i}/{len(records)}] Exporting {label}...")
+        try:
+            d_resp, d_soup, cnum = fetch_docket_page(session, target, delay=delay)
+            out_file = out_dir / f"{slugify(cnum or label)}{ext}"
+            export_docket(session, d_resp, d_soup, cnum, fmt, output_path=out_file, delay=delay)
+            ok_count += 1
+        except Exception as exc:
+            log(f"Skipped {label}: {exc}")
+    ui_print(style(f"Batch export complete: {ok_count}/{len(records)} saved to {out_dir}", "green"))
+
+
+def _browse_local_exports_interactive() -> None:
+    if not EXPORT_DIR.exists():
+        ui_print(style(f"No exports yet ({EXPORT_DIR}).", "yellow"))
+        return
+    files = sorted((p for p in EXPORT_DIR.iterdir() if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not files:
+        ui_print(style(f"No exported files in {EXPORT_DIR}.", "yellow"))
+        return
+    ui_print("\n" + style(f"Saved Exports ({EXPORT_DIR}):", "bold"))
+    for i, p in enumerate(files[:30], start=1):
+        size_kb = p.stat().st_size / 1024
+        mtime = datetime.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        ui_print(f"  {i:>2}. {p.name:<36} {size_kb:>6.1f} KB  {mtime}")
+    try:
+        raw = prompt("File # to view/open (blank to cancel)")
+    except _PromptAbort:
+        return
+    if not raw.isdigit():
+        return
+    idx = int(raw) - 1
+    if not (0 <= idx < min(len(files), 30)):
+        return
+    chosen = files[idx]
+    if chosen.suffix.lower() in (".md", ".json", ".html", ".txt"):
+        lang_map = {".md": "md", ".json": "json", ".html": "html", ".txt": "text"}
+        try:
+            act = prompt("[v] View in pager or [o] Open externally", default="v").lower()
+        except _PromptAbort:
+            return
+        if act == "o":
+            ok, info = open_external(str(chosen), is_url=False)
+            if not ok:
+                ui_print(style(info, "yellow"))
+        else:
+            page_text(chosen.read_text(encoding="utf-8", errors="replace"), language=lang_map.get(chosen.suffix.lower(), "text"))
+    else:
+        ok, info = open_external(str(chosen), is_url=False)
+        if not ok:
+            ui_print(style(info, "yellow"))
+
+
+def _prompt_history_query() -> Optional[Dict[str, Any]]:
+    history = load_search_history()
+    if not history:
+        ui_print(style("No search history yet.", "yellow"))
+        return None
+    ui_print("\n" + style("Recent Searches:", "bold"))
+    for i, entry in enumerate(history, start=1):
+        summary = format_query_summary(entry.get("query", {}))
+        cnt = entry.get("result_count", "?")
+        ts = entry.get("ts", "")
+        ui_print(f"  {i:>2}. {summary}  ({cnt} results · {ts})")
+    try:
+        raw = prompt("History # to re-run, [c] clear, or blank to cancel").lower()
+    except _PromptAbort:
+        return None
+    if raw == "c":
+        if confirm("Clear all search history?", default_yes=False):
+            _save_json_file(HISTORY_FILE, [])
+            ui_print(style("History cleared.", "green"))
+        return None
+    if raw.isdigit():
+        idx = int(raw) - 1
+        if 0 <= idx < len(history):
+            return dict(history[idx].get("query", {}))
+    return None
+
+
+def _browse_bookmarks_interactive(
+    session: requests.Session,
+    delay: float,
+    docket_cache: Dict[str, Tuple[requests.Response, BeautifulSoup, Optional[str], Dict[str, Any]]],
+    use_fzf: bool,
+) -> Optional[str]:
+    while True:
+        bms = load_bookmarks()
+        if not bms:
+            ui_print(style("No bookmarks saved yet. Press [k] inside any docket to bookmark it.", "yellow"))
+            return None
+        items = sorted(bms.values(), key=lambda x: x.get("saved_at", ""), reverse=True)
+        ui_print("\n" + style(f"Bookmarked Cases ({len(items)}):", "bold"))
+        for i, b in enumerate(items, start=1):
+            note = f" — {b['note']}" if b.get("note") else ""
+            ui_print(f"  {i:>2}. {b.get('case_number', ''):<19} | {b.get('filing_date', ''):<10} | {b.get('case_title', '')}{note}")
+        try:
+            raw = prompt("Bookmark # to open, [d] delete #, or blank to go back").lower()
+        except _PromptAbort:
+            return None
+        if not raw or raw in ("b", "back"):
+            return None
+        if raw.startswith("d"):
+            num = raw[1:].strip()
+            if not num:
+                try:
+                    num = prompt("Delete bookmark #")
+                except _PromptAbort:
+                    continue
+            if num.isdigit():
+                idx = int(num) - 1
+                if 0 <= idx < len(items):
+                    cnum = items[idx]["case_number"]
+                    del bms[cnum]
+                    save_bookmarks(bms)
+                    ui_print(style(f"Deleted bookmark {cnum}.", "green"))
+            continue
+        if raw.isdigit():
+            idx = int(raw) - 1
+            if 0 <= idx < len(items):
+                action = view_docket_interactive(session, items[idx], delay=delay, docket_cache=docket_cache, use_fzf=use_fzf)
+                if action in ("quit", "new"):
+                    return action
+
+
+def _print_tui_banner(use_fzf: bool) -> None:
+    tools = []
+    if use_fzf and shutil.which("fzf"):
+        tools.append("fzf")
+    if shutil.which("bat") or shutil.which("batcat"):
+        tools.append("bat")
+    elif shutil.which("less"):
+        tools.append("less")
+    if shutil.which("termux-open"):
+        tools.append("termux-open")
+    tool_str = ", ".join(tools) if tools else "stdlib only"
+    bm_cnt = len(load_bookmarks())
+    hist_cnt = len(load_search_history())
+    ui_print("\n" + style("=== New Mexico Courts Interactive TUI ===", "cyan", "bold"))
+    ui_print(style(f"  Tools: {tool_str}  |  Bookmarks: {bm_cnt}  |  History: {hist_cnt}", "dim"))
+
+
+def _prompt_name_search() -> Optional[Dict[str, Any]]:
+    last = prompt("Last Name (blank to cancel)")
+    if not last:
+        return None
+    first = prompt("First Name (optional)")
+    middle = prompt("Middle Name/Initial (optional)")
+    c_in = prompt("County [all/bernalillo/valencia/sandoval/san-miguel]", default="all").lower()
+    county = c_in if c_in in COUNTY_MATCHERS else None
+    cat_in = prompt("Category [CR/CV/DM/DV/PB/TR or blank for all]").upper() or None
+    q: Dict[str, Any] = {
+        "last": last,
+        "first": first,
+        "middle": middle,
+        "county": county,
+        "category": cat_in,
+    }
+    if confirm("Set advanced filters (court type, DOB, DL, limit)?", default_yes=False):
+        ct = prompt("Court type [D/M/T/U or blank]").upper()
+        if ct in ("D", "M", "T", "U"):
+            q["court_type"] = ct
+        dob = prompt("Exact DOB (MM/DD/YYYY or blank)")
+        if dob:
+            q["dob"] = dob
+        else:
+            yob = prompt("Birth year (YYYY or blank)")
+            if yob:
+                q["year_dob"] = yob
+        dl = prompt("Driver's license # (optional)")
+        if dl:
+            q["dl"] = dl
+            dl_state = prompt("DL state code", default="NM").upper()
+            if dl_state:
+                q["dl_state"] = dl_state
+        lim_raw = prompt("Results per page [10/20/30/40/50]", default="50")
+        if lim_raw.isdigit() and int(lim_raw) in RESULTS_LIMIT_MAP:
+            q["limit"] = int(lim_raw)
+    return q
+
+
+def _run_results_loop(
+    session: requests.Session,
+    data: Dict[str, Any],
+    query_county: Optional[str],
+    delay: float,
+    use_fzf: bool,
+    docket_cache: Dict[str, Tuple[requests.Response, BeautifulSoup, Optional[str], Dict[str, Any]]],
+) -> Tuple[str, bool]:
+    """Browse results with client-side filter/sort/pagination and docket viewer. Returns (next_action, use_fzf)."""
+    all_records: List[Dict[str, Any]] = list(data.get("results", []))
+    next_page_url: Optional[str] = data.get("next_page_url")
+    text_filter = ""
+    county_filter = query_county
+    sort_mode = "default"
+
+    # Wait: data["results"] is already county-filtered if execute_search applied county.
+    # Keep active_county purely as a display/extra filter marker.
+    while True:
+        visible = filter_and_sort_results(
+            all_records,
+            text_filter=text_filter,
+            county_filter=None,  # already applied on fetch; text_filter & re-county apply below
+            sort_mode=sort_mode,
+        )
+        if county_filter and county_filter != query_county:
+            visible = filter_and_sort_results(visible, county_filter=county_filter)
+
+        tags = [f"{len(visible)}/{len(all_records)} case(s)"]
+        if county_filter:
+            tags.append(f"county:{county_filter}")
+        if text_filter:
+            tags.append(f"filter:{text_filter!r}")
+        if sort_mode != "default":
+            tags.append(f"sort:{sort_mode}")
+        if next_page_url:
+            tags.append("more available")
+        status_line = " | ".join(tags)
+
+        act, val = pick_case_interactive(
+            visible,
+            use_fzf=use_fzf,
+            status_line=status_line,
+            has_next_page=bool(next_page_url),
+        )
+
+        if act == "quit":
+            return "quit", use_fzf
+        if act in ("new", "back"):
+            return "new", use_fzf
+        if act == "toggle_fzf":
+            use_fzf = not use_fzf
+            continue
+        if act == "filter":
+            try:
+                nf = prompt("Filter text (blank to clear)", default=text_filter)
+            except _PromptAbort:
+                continue
+            text_filter = nf
+            continue
+        if act == "sort":
+            sort_mode = _pick_sort_mode(sort_mode)
+            continue
+        if act == "reset":
+            text_filter = ""
+            county_filter = query_county
+            sort_mode = "default"
+            continue
+        if act == "more" and next_page_url:
+            log("Fetching next page of results...")
+            try:
+                more_resp = fetch(session, "GET", next_page_url, delay=delay)
+                more_soup = BeautifulSoup(more_resp.text, "html.parser")
+                new_rows = parse_search_results_table(more_soup, more_resp.url)
+                if query_county:
+                    new_rows = [r for r in new_rows if matches_county(r, query_county)]
+                all_records.extend(new_rows)
+                next_page_url = find_next_page_url(more_soup, more_resp.url)
+                ui_print(style(f"Loaded {len(new_rows)} additional row(s).", "green"))
+            except Exception as exc:
+                log(f"Failed to load next page: {exc}")
+            continue
+        if act == "export":
+            _batch_export_interactive(session, visible, delay=delay)
+            continue
+        if act == "bookmarks":
+            bm_act = _browse_bookmarks_interactive(session, delay=delay, docket_cache=docket_cache, use_fzf=use_fzf)
+            if bm_act in ("quit", "new"):
+                return bm_act, use_fzf
+            continue
+        if act == "select":
+            d_act = view_docket_interactive(
+                session,
+                visible[val],
+                delay=delay,
+                docket_cache=docket_cache,
+                use_fzf=use_fzf,
+            )
+            if d_act == "quit":
+                return "quit", use_fzf
+            if d_act == "new":
+                return "new", use_fzf
+
+
 def cmd_interactive(args: argparse.Namespace) -> int:
     session = build_session(reset_cookies=args.reset_session)
     use_fzf = not args.no_fzf
-    preset = bool(args.case or args.party or args.last)
+    docket_cache: Dict[str, Tuple[requests.Response, BeautifulSoup, Optional[str], Dict[str, Any]]] = {}
+
+    preset_query: Optional[Dict[str, Any]] = None
+    if args.case or args.party or args.last:
+        preset_query = {
+            "case": args.case,
+            "party": args.party,
+            "last": args.last,
+            "first": args.first,
+            "middle": getattr(args, "middle", "") or "",
+            "dob": getattr(args, "dob", None),
+            "year_dob": getattr(args, "year_dob", None),
+            "dl": getattr(args, "dl", None),
+            "dl_state": getattr(args, "dl_state", None),
+            "court_type": getattr(args, "court_type", None),
+            "category": args.category,
+            "county": args.county,
+            "limit": getattr(args, "limit", None) or 50,
+        }
 
     while True:
-        if preset:
-            q_case = args.case
-            q_party = args.party
-            q_last = args.last
-            q_first = args.first
-            q_county = args.county
-            q_category = args.category
-            preset = False
+        query: Optional[Dict[str, Any]] = None
+        if preset_query is not None:
+            query = preset_query
+            preset_query = None
         else:
-            print("\n=== New Mexico Courts Interactive Search ===")
-            mode = input("Search by [1] Name, [2] Case Number, or [q] Quit [1]: ").strip().lower() or "1"
-            if mode == "q":
+            _print_tui_banner(use_fzf)
+            ui_print("  [1] Name Search    [2] Case Number   [3] Recent Searches")
+            ui_print("  [4] Bookmarks      [5] Saved Exports [q] Quit")
+            try:
+                mode = prompt("Mode", default="1").lower()
+            except _PromptAbort:
                 return 0
-            q_case = q_party = q_last = q_county = q_category = None
-            q_first = ""
+
+            if mode in ("q", "quit"):
+                return 0
             if mode == "2":
-                q_case = input("Case Number (e.g. D-202-CR-202500655): ").strip()
-                if not q_case:
+                try:
+                    cnum = prompt("Case Number (e.g. D-202-CR-202500655)")
+                except _PromptAbort:
                     continue
+                if not cnum:
+                    continue
+                query = {"case": cnum}
+            elif mode == "3":
+                query = _prompt_history_query()
+                if not query:
+                    continue
+            elif mode == "4":
+                bm_act = _browse_bookmarks_interactive(session, delay=args.delay, docket_cache=docket_cache, use_fzf=use_fzf)
+                if bm_act == "quit":
+                    return 0
+                continue
+            elif mode == "5":
+                _browse_local_exports_interactive()
+                continue
             else:
-                q_last = input("Last Name: ").strip()
-                if not q_last:
+                try:
+                    query = _prompt_name_search()
+                except _PromptAbort:
                     continue
-                q_first = input("First Name (optional): ").strip()
-                c_in = input("County [all/bernalillo/valencia/sandoval/san-miguel] (all): ").strip().lower()
-                q_county = c_in if c_in in COUNTY_MATCHERS else None
-                cat_in = input("Category [CR/CV/DV/TR or blank for all]: ").strip().upper()
-                q_category = cat_in or None
+                if not query:
+                    continue
 
         try:
             data, _ = execute_search(
                 session,
-                party=q_party,
-                last=q_last,
-                first=q_first,
-                case=q_case,
-                county=q_county,
-                category=q_category,
-                limit=50,
+                party=query.get("party"),
+                last=query.get("last"),
+                first=query.get("first", ""),
+                middle=query.get("middle", ""),
+                dob=query.get("dob"),
+                year_dob=query.get("year_dob"),
+                dl=query.get("dl"),
+                dl_state=query.get("dl_state"),
+                case=query.get("case"),
+                court_type=query.get("court_type"),
+                category=query.get("category"),
+                county=query.get("county"),
+                limit=query.get("limit") or 50,
                 pages=args.pages,
                 delay=args.delay,
+                debug_html=args.debug_html,
             )
         except Exception as exc:
             log(f"Search failed: {exc}")
             continue
 
         results = data["results"]
-        print(f"\nFound {len(results)} matching case(s) (unfiltered: {data['unfiltered_count']}).")
+        record_search_history(query, len(results))
+        ui_print(style(f"\nFound {len(results)} matching case(s) (unfiltered: {data['unfiltered_count']}).", "green"))
+        for msg in data.get("portal_messages", []):
+            ui_print(style(f"  Portal: {msg}", "dim"))
         if not results:
             continue
 
-        while True:
-            idx = pick_case_interactive(results, use_fzf=use_fzf)
-            if idx is None:
-                again = input("Run a new search? [Y/n] > ").strip().lower()
-                if again == "n":
-                    return 0
-                break
-            if idx == -2:
-                break
-            if idx < 0:
-                continue
-
-            action = view_docket_interactive(session, results[idx], delay=args.delay)
-            if action == "quit":
-                return 0
-            if action == "new":
-                break
+        next_act, use_fzf = _run_results_loop(
+            session,
+            data,
+            query_county=query.get("county"),
+            delay=args.delay,
+            use_fzf=use_fzf,
+            docket_cache=docket_cache,
+        )
+        if next_act == "quit":
+            return 0
 
 
 # =============================================================================
@@ -1263,6 +2215,19 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 def cmd_docket(args: argparse.Namespace) -> int:
     session = build_session(reset_cookies=args.reset_session)
+    if getattr(args, "interactive", False):
+        record = {
+            "case_number": extract_case_number_from_target(args.target) or "",
+            "docket_url": args.target if args.target.startswith("http") else "",
+        }
+        view_docket_interactive(
+            session,
+            record,
+            delay=args.delay,
+            use_fzf=not getattr(args, "no_fzf", False),
+        )
+        return 0
+
     resp, soup, case_num = fetch_docket_page(session, args.target, delay=args.delay, debug_html=args.debug_html)
     out_path = pathlib.Path(args.output) if args.output else None
     result = export_docket(
@@ -1331,15 +2296,24 @@ def main() -> int:
     )
     p_docket.add_argument("-o", "--output", help="Write output to file path instead of stdout.")
     p_docket.add_argument("--open", action="store_true", help="Open saved file via termux-open (Android viewer / Print dialog).")
+    p_docket.add_argument("-i", "--interactive", action="store_true", help="Open directly in the interactive docket viewer.")
+    p_docket.add_argument("--no-fzf", action="store_true", help="Use numbered menu instead of fzf in interactive mode.")
     p_docket.set_defaults(func=cmd_docket)
 
     p_tui = sub.add_parser("tui", aliases=["interactive", "i"], help="Interactive search, fuzzy picker, and docket viewer.")
     p_tui.add_argument("--party", help="Optional pre-filled party name.")
     p_tui.add_argument("--last", help="Optional pre-filled last name.")
     p_tui.add_argument("--first", default="", help="Optional pre-filled first name.")
+    p_tui.add_argument("--middle", default="", help="Optional pre-filled middle name/initial.")
+    p_tui.add_argument("--dob", help="Optional pre-filled exact DOB (MM/DD/YYYY).")
+    p_tui.add_argument("--year-dob", help="Optional pre-filled 4-digit birth year (YYYY).")
+    p_tui.add_argument("--dl", help="Optional pre-filled driver's license number.")
+    p_tui.add_argument("--dl-state", help="Optional pre-filled 2-letter DL state code.")
     p_tui.add_argument("--case", help="Optional pre-filled case number.")
+    p_tui.add_argument("--court-type", choices=["D", "M", "T", "U"], help="Optional court type filter.")
     p_tui.add_argument("--county", choices=["bernalillo", "valencia", "sandoval", "san-miguel"])
     p_tui.add_argument("--category", help="Optional 2-char case category.")
+    p_tui.add_argument("--limit", type=int, choices=[10, 20, 30, 40, 50], help="Results per page (default 50).")
     p_tui.add_argument("--pages", type=int, default=1, help="Max search pages to load.")
     p_tui.add_argument("--no-fzf", action="store_true", help="Use numbered menu instead of fzf.")
     p_tui.set_defaults(func=cmd_interactive)
