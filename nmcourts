@@ -1,0 +1,1355 @@
+#!/usr/bin/env python3
+"""
+nm_courts.py (v3.0) - Termux-compatible CLI & interactive TUI for New Mexico Courts Case Lookup
+(https://caselookup.nmcourts.gov/caselookup/app)
+
+Features:
+  - Locked to live Apache Tapestry 4 form fields & SearchResults (#cl) table
+  - Full docket_url retrieval in json, markdown, html, raw-html, print, or pdf
+  - Automatic disclaimer acceptance & stale-session recovery
+  - Interactive TUI/REPL (nmcourts tui) with optional fzf / bat / termux-open integration
+
+Non-interactive stdout: requested payload only | Diagnostics & prompts: stderr
+"""
+
+import argparse
+import http.cookiejar
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup, NavigableString, Tag
+
+BASE_URL = "https://caselookup.nmcourts.gov/caselookup/app"
+CACHE_DIR = pathlib.Path.home() / ".cache" / "nmcourts"
+EXPORT_DIR = CACHE_DIR / "exports"
+COOKIE_FILE = CACHE_DIR / "cookies.txt"
+PROBE_FILE = CACHE_DIR / "probe.json"
+DEBUG_HTML_FILE = CACHE_DIR / "last_response.html"
+
+USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+
+# Exact <select name="results"> option values from live probe
+RESULTS_LIMIT_MAP = {
+    10: "1",
+    20: "0",
+    30: "2",
+    40: "3",
+    50: "4",
+}
+
+# Client-side county matchers (case number prefixes + court/location labels).
+# Note: "Bernalillo" town is the Sandoval County seat, so Bernalillo County
+# matches D-202 / T-4 / Albuquerque / Metro rather than bare "bernalillo".
+COUNTY_MATCHERS: Dict[str, List[str]] = {
+    "bernalillo": [
+        "d-202", "d202", "t-4", "t4",
+        "albuquerque", "metropolitan", "metro court", "2nd judicial", "second judicial",
+    ],
+    "valencia": [
+        "d-1314", "d1314", "m-59", "m59",
+        "valencia", "los lunas", "belen",
+    ],
+    "sandoval": [
+        "d-1329", "d1329",
+        "sandoval", "rio rancho", "cuba", "bernalillo magistrate",
+    ],
+    "san-miguel": [
+        "d-412", "d412",
+        "san miguel", "las vegas", "4th judicial", "fourth judicial",
+    ],
+}
+
+PRINT_CSS = """
+@page { size: letter; margin: 0.6in; }
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 11pt;
+    line-height: 1.4;
+    color: #111;
+    margin: 20px auto;
+    max-width: 960px;
+    padding: 0 16px;
+}
+h1, h2, h3, h4 {
+    color: #0b2545;
+    border-bottom: 1px solid #cbd5e1;
+    padding-bottom: 4px;
+    margin-top: 1.2em;
+    page-break-after: avoid;
+}
+.meta-bar {
+    font-size: 9pt;
+    color: #475569;
+    margin-bottom: 16px;
+    word-break: break-all;
+}
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0 18px 0;
+    font-size: 9.5pt;
+}
+th, td {
+    border: 1px solid #cbd5e1;
+    padding: 5px 8px;
+    text-align: left;
+    vertical-align: top;
+}
+th {
+    background-color: #f1f5f9;
+    font-weight: 600;
+}
+tr { page-break-inside: avoid; }
+tr:nth-child(even) td { background-color: #f8fafc; }
+@media print {
+    body { margin: 0; padding: 0; max-width: none; }
+    .no-print { display: none !important; }
+}
+""".strip()
+
+
+def log(msg: str) -> None:
+    print(f"[nmcourts] {msg}", file=sys.stderr)
+
+
+def clean_text(node: Any) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return re.sub(r"\s+", " ", node.replace("\xa0", " ")).strip()
+    return re.sub(r"\s+", " ", node.get_text(" ", strip=True).replace("\xa0", " ")).strip()
+
+
+def slugify(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_") or "docket"
+
+
+def build_session(reset_cookies: bool = False) -> requests.Session:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    jar = http.cookiejar.MozillaCookieJar(str(COOKIE_FILE))
+    if not reset_cookies and COOKIE_FILE.exists():
+        try:
+            jar.load(ignore_discard=True, ignore_expires=True)
+        except Exception as exc:
+            log(f"Cookie reload skipped ({exc}); starting fresh session.")
+    session.cookies = jar
+    return session
+
+
+def save_cookies(session: requests.Session) -> None:
+    if isinstance(session.cookies, http.cookiejar.MozillaCookieJar):
+        session.cookies.save(ignore_discard=True, ignore_expires=True)
+
+
+def fetch(
+    session: requests.Session,
+    method: str,
+    url: str,
+    delay: float = 1.0,
+    **kwargs: Any,
+) -> requests.Response:
+    if delay > 0:
+        time.sleep(delay)
+    resp = session.request(method, url, timeout=25, **kwargs)
+    resp.raise_for_status()
+    save_cookies(session)
+    return resp
+
+
+def extract_forms(soup: BeautifulSoup, current_url: str) -> List[Dict[str, Any]]:
+    forms_out: List[Dict[str, Any]] = []
+    for idx, form in enumerate(soup.find_all("form")):
+        action = urljoin(current_url, form.get("action") or current_url)
+        method = (form.get("method") or "GET").upper()
+        fields: List[Dict[str, Any]] = []
+
+        for inp in form.find_all("input"):
+            name = inp.get("name")
+            if not name:
+                continue
+            fields.append({
+                "tag": "input",
+                "type": (inp.get("type") or "text").lower(),
+                "name": name,
+                "id": inp.get("id") or "",
+                "value": inp.get("value") or "",
+                "checked": inp.has_attr("checked"),
+            })
+
+        for sel in form.find_all("select"):
+            name = sel.get("name")
+            if not name:
+                continue
+            options = [
+                {
+                    "value": opt.get("value", ""),
+                    "label": clean_text(opt),
+                    "selected": opt.has_attr("selected"),
+                }
+                for opt in sel.find_all("option")
+            ]
+            fields.append({
+                "tag": "select",
+                "name": name,
+                "id": sel.get("id") or "",
+                "options": options,
+            })
+
+        forms_out.append({
+            "index": idx,
+            "id": form.get("id") or "",
+            "method": method,
+            "action": action,
+            "fields": fields,
+        })
+    return forms_out
+
+
+def extract_nav_links(soup: BeautifulSoup, current_url: str) -> List[Dict[str, str]]:
+    links: List[Dict[str, str]] = []
+    for a in soup.find_all("a", href=True):
+        text = clean_text(a)
+        if text:
+            links.append({"text": text, "href": urljoin(current_url, a["href"])})
+    return links
+
+
+def build_base_payload(form: Dict[str, Any]) -> Dict[str, str]:
+    payload: Dict[str, str] = {}
+    for f in form["fields"]:
+        if f["tag"] == "input":
+            ftype = f["type"]
+            if ftype in ("hidden", "text", "search"):
+                payload[f["name"]] = f["value"]
+            elif ftype in ("checkbox", "radio") and f.get("checked"):
+                payload[f["name"]] = f["value"] or "on"
+        elif f["tag"] == "select":
+            selected = next((o["value"] for o in f["options"] if o["selected"]), None)
+            if selected is not None:
+                payload[f["name"]] = selected
+            elif f["options"]:
+                payload[f["name"]] = f["options"][0]["value"]
+    return payload
+
+
+def is_disclaimer_page(soup: BeautifulSoup) -> bool:
+    title = clean_text(soup.title).lower() if soup.title else ""
+    return "disclaimer" in title or soup.find("form", id="disclaimerForm") is not None
+
+
+def is_stale_session_page(soup: BeautifulSoup) -> bool:
+    title = clean_text(soup.title).lower() if soup.title else ""
+    body = clean_text(soup).lower()
+    return (
+        "stale" in title
+        or "timed out" in body
+        or "session has expired" in body
+        or "stale session" in body
+    )
+
+
+def accept_disclaimer_if_needed(
+    session: requests.Session,
+    resp: requests.Response,
+    delay: float,
+) -> Tuple[requests.Response, BeautifulSoup]:
+    soup = BeautifulSoup(resp.text, "html.parser")
+    if not is_disclaimer_page(soup):
+        return resp, soup
+
+    log("Disclaimer gate detected; accepting...")
+    forms = extract_forms(soup, resp.url)
+    disc_form = next((f for f in forms if f["id"] == "disclaimerForm"), forms[0] if forms else None)
+    if not disc_form:
+        raise RuntimeError("Disclaimer page detected but disclaimerForm was not found.")
+
+    payload = build_base_payload(disc_form)
+    payload["Submit"] = "I Accept"
+    resp = fetch(session, disc_form["method"], disc_form["action"], delay=delay, data=payload)
+    soup = BeautifulSoup(resp.text, "html.parser")
+    log("Disclaimer accepted.")
+    return resp, soup
+
+
+def navigate_tab(
+    session: requests.Session,
+    resp: requests.Response,
+    soup: BeautifulSoup,
+    tab_label: str,
+    delay: float,
+) -> Tuple[requests.Response, BeautifulSoup]:
+    for link in extract_nav_links(soup, resp.url):
+        if link["text"].strip().lower() == tab_label.lower():
+            resp = fetch(session, "GET", link["href"], delay=delay)
+            return resp, BeautifulSoup(resp.text, "html.parser")
+    return resp, soup
+
+
+def extract_portal_messages(soup: BeautifulSoup) -> List[str]:
+    messages: List[str] = []
+    for p in soup.find_all("p", class_="total"):
+        txt = clean_text(p)
+        if txt and txt not in messages:
+            messages.append(txt)
+    for el in soup.find_all(["span", "div", "p", "td"], class_=re.compile(r"(error|warn|msg|alert|notice)", re.I)):
+        txt = clean_text(el)
+        if txt and len(txt) < 300 and txt not in messages:
+            messages.append(txt)
+    body_text = clean_text(soup)
+    for pattern in (r"No (?:cases|records|results) found[^.]*\.", r"Your search returned \d+[^.]*\."):
+        for match in re.findall(pattern, body_text, re.I):
+            if match not in messages:
+                messages.append(match)
+    return messages
+
+
+def find_next_page_url(soup: BeautifulSoup, current_url: str) -> Optional[str]:
+    paginator = soup.find("span", class_="paginator")
+    scope = paginator if paginator else soup
+    for a in scope.find_all("a", href=True):
+        txt = clean_text(a).lower()
+        if txt in (">", "next", "next >", "next page"):
+            return urljoin(current_url, a["href"])
+    return None
+
+
+def parse_search_results_table(soup: BeautifulSoup, current_url: str) -> List[Dict[str, Any]]:
+    cl_table = soup.find("table", id="cl")
+    if not cl_table:
+        return []
+    col_map = {
+        "fullCaseNumberColumnValue": "case_number",
+        "nameColumnValue": "party_name",
+        "dobColumnValue": "dob",
+        "partyTypeColumnValue": "party_type",
+        "partyNumberColumnValue": "party_number",
+        "caseTitleColumnValue": "case_title",
+        "caseJudgeColumnValue": "case_judge",
+        "courtDescriptionColumnValue": "court",
+        "filingDateColumnValue": "filing_date",
+    }
+    records: List[Dict[str, Any]] = []
+    for tr in cl_table.find_all("tr", class_=re.compile(r"^(even|odd)$")):
+        row_dict: Dict[str, Any] = {}
+        docket_url: Optional[str] = None
+        for td in tr.find_all("td", recursive=False):
+            td_classes = td.get("class") or []
+            matched_key = next((col_map[c] for c in td_classes if c in col_map), None)
+            if not matched_key:
+                continue
+            row_dict[matched_key] = clean_text(td)
+            if matched_key == "case_number":
+                a = td.find("a", href=True)
+                if a:
+                    docket_url = urljoin(current_url, a["href"])
+        if docket_url:
+            row_dict["docket_url"] = docket_url
+        if row_dict:
+            records.append(row_dict)
+    return records
+
+
+def matches_county(record: Dict[str, Any], county: str) -> bool:
+    tokens = COUNTY_MATCHERS.get(county.lower(), [county.lower()])
+    blob = " ".join(str(v) for k, v in record.items() if k != "docket_url").lower()
+    return any(tok in blob for tok in tokens)
+
+
+def resolve_select_value_by_label(form: Dict[str, Any], select_name: str, target_label: str) -> Optional[str]:
+    sel = next((f for f in form["fields"] if f["tag"] == "select" and f["name"] == select_name), None)
+    if not sel:
+        return None
+    for opt in sel["options"]:
+        if opt["label"].strip().upper() == target_label.strip().upper():
+            return opt["value"]
+    return None
+
+
+def extract_case_number_from_target(target: str) -> Optional[str]:
+    if not target.startswith("http"):
+        return target.strip().upper()
+    qs = parse_qs(urlparse(target).query)
+    for val in qs.get("sp", []):
+        # Tapestry encodes strings as "S<value>"
+        if val.startswith("S") and len(val) > 3:
+            return val[1:].strip().upper()
+    return None
+
+
+# =============================================================================
+# Core Search & Session-Resilient Docket Retrieval
+# =============================================================================
+
+def execute_search(
+    session: requests.Session,
+    *,
+    party: Optional[str] = None,
+    last: Optional[str] = None,
+    first: str = "",
+    middle: str = "",
+    dob: Optional[str] = None,
+    year_dob: Optional[str] = None,
+    dl: Optional[str] = None,
+    dl_state: Optional[str] = None,
+    case: Optional[str] = None,
+    court_type: Optional[str] = None,
+    category: Optional[str] = None,
+    county: Optional[str] = None,
+    limit: Optional[int] = None,
+    pages: int = 1,
+    delay: float = 1.0,
+    debug_html: bool = False,
+) -> Tuple[Dict[str, Any], requests.Response]:
+    resp = fetch(session, "GET", BASE_URL, delay=0)
+    resp, soup = accept_disclaimer_if_needed(session, resp, delay=delay)
+
+    if case:
+        resp, soup = navigate_tab(session, resp, soup, "Case Number Search", delay=delay)
+        forms = extract_forms(soup, resp.url)
+        if not forms:
+            raise RuntimeError("No form found on Case Number Search tab.")
+        form = max(forms, key=lambda f: len(f["fields"]))
+        payload = build_base_payload(form)
+        case_field = next(
+            (
+                f["name"] for f in form["fields"]
+                if f["tag"] == "input" and f["type"] == "text"
+                and any(k in f["name"].lower() for k in ("case", "number"))
+            ),
+            None,
+        )
+        if not case_field:
+            raise RuntimeError("Could not detect case number input field.")
+        payload[case_field] = case.strip().upper()
+        submit_field = next((f for f in form["fields"] if f["tag"] == "input" and f["type"] == "submit"), None)
+        if submit_field:
+            payload[submit_field["name"]] = submit_field["value"] or "Search"
+    else:
+        forms = extract_forms(soup, resp.url)
+        form = next((f for f in forms if f["id"] == "nameSearchForm"), forms[0] if forms else None)
+        if not form:
+            raise RuntimeError("nameSearchForm not found on page.")
+        payload = build_base_payload(form)
+
+        if party:
+            party_str = party.strip().upper()[:35]
+        else:
+            parts = [p.strip() for p in (last, first, middle) if p and p.strip()]
+            party_str = " ".join(parts).upper()[:35]
+        payload["partyName"] = party_str
+
+        if dob:
+            payload["dob"] = dob
+        if year_dob:
+            payload["yearOnlyDob"] = year_dob
+        if dl:
+            payload["driversLicense"] = dl
+        if dl_state:
+            state_val = resolve_select_value_by_label(form, "dlState", dl_state)
+            if state_val is not None:
+                payload["dlState"] = state_val
+        if court_type:
+            payload["courtTypeSelection"] = court_type.upper()
+        if category:
+            payload["caseCategory"] = category.strip().upper()[:2]
+
+        effective_limit = limit or (50 if county else 20)
+        payload["results"] = RESULTS_LIMIT_MAP[effective_limit]
+        payload["Submit"] = "Name Search"
+
+    res_resp = fetch(session, form["method"], form["action"], delay=delay, data=payload)
+    res_soup = BeautifulSoup(res_resp.text, "html.parser")
+
+    all_records = parse_search_results_table(res_soup, res_resp.url)
+    messages = extract_portal_messages(res_soup)
+    next_url = find_next_page_url(res_soup, res_resp.url)
+
+    pages_fetched = 1
+    while next_url and pages_fetched < pages:
+        log(f"Fetching page {pages_fetched + 1}...")
+        res_resp = fetch(session, "GET", next_url, delay=delay)
+        res_soup = BeautifulSoup(res_resp.text, "html.parser")
+        all_records.extend(parse_search_results_table(res_soup, res_resp.url))
+        next_url = find_next_page_url(res_soup, res_resp.url)
+        pages_fetched += 1
+
+    if debug_html:
+        DEBUG_HTML_FILE.write_text(res_resp.text, encoding="utf-8")
+        log(f"Search HTML dumped to {DEBUG_HTML_FILE}")
+
+    filtered = [r for r in all_records if matches_county(r, county)] if county else all_records
+
+    result_obj = {
+        "status": "ok",
+        "query": {
+            "party": payload.get("partyName"),
+            "case": case,
+            "court_type": court_type,
+            "category": category,
+            "county_filter": county,
+        },
+        "pages_fetched": pages_fetched,
+        "unfiltered_count": len(all_records),
+        "result_count": len(filtered),
+        "next_page_url": next_url,
+        "portal_messages": messages,
+        "results": filtered,
+    }
+    return result_obj, res_resp
+
+
+def fetch_docket_page(
+    session: requests.Session,
+    target: str,
+    delay: float = 1.0,
+    debug_html: bool = False,
+) -> Tuple[requests.Response, BeautifulSoup, Optional[str]]:
+    """
+    Fetch a docket_url or bare case number.
+    Automatically recovers from expired/stale Tapestry sessions by re-accepting
+    the disclaimer and resolving via Case Number Search if needed.
+    """
+    case_num = extract_case_number_from_target(target)
+
+    if target.startswith("http"):
+        resp = fetch(session, "GET", target, delay=delay)
+        soup = BeautifulSoup(resp.text, "html.parser")
+        if not is_disclaimer_page(soup) and not is_stale_session_page(soup):
+            if debug_html:
+                DEBUG_HTML_FILE.write_text(resp.text, encoding="utf-8")
+                log(f"Docket HTML dumped to {DEBUG_HTML_FILE}")
+            return resp, soup, case_num
+
+        log("Session expired or disclaimer gate hit on docket_url; re-establishing session...")
+        resp, soup = accept_disclaimer_if_needed(session, resp, delay=delay)
+        # Retry direct URL with fresh session cookie
+        resp = fetch(session, "GET", target, delay=delay)
+        soup = BeautifulSoup(resp.text, "html.parser")
+        if not is_disclaimer_page(soup) and not is_stale_session_page(soup) and not soup.find("form", id="nameSearchForm"):
+            if debug_html:
+                DEBUG_HTML_FILE.write_text(resp.text, encoding="utf-8")
+            return resp, soup, case_num
+
+    # Fallback (or direct bare case number): resolve via Case Number Search
+    if not case_num:
+        raise RuntimeError(f"Unable to resolve docket target: {target}")
+
+    log(f"Resolving case '{case_num}' via Case Number Search...")
+    search_data, res_resp = execute_search(session, case=case_num, delay=delay, debug_html=debug_html)
+    res_soup = BeautifulSoup(res_resp.text, "html.parser")
+
+    # Case Number Search may land directly on CaseDetail or on a 1-row SearchResults table
+    if search_data["results"]:
+        docket_url = search_data["results"][0].get("docket_url")
+        if docket_url:
+            resp = fetch(session, "GET", docket_url, delay=delay)
+            soup = BeautifulSoup(resp.text, "html.parser")
+            if debug_html:
+                DEBUG_HTML_FILE.write_text(resp.text, encoding="utf-8")
+            return resp, soup, case_num
+
+    return res_resp, res_soup, case_num
+
+
+# =============================================================================
+# Docket Content Parsers & Formatters (JSON / Markdown / Clean HTML / Print PDF)
+# =============================================================================
+
+def get_docket_content_root(soup: BeautifulSoup) -> Tag:
+    """Isolate main docket body, excluding global header/nav/footer chrome."""
+    clone = BeautifulSoup(str(soup), "html.parser")
+    for sel in ("script", "style", "noscript", "#header", "#menu", "#footer-wrapper", "#bottom"):
+        for node in clone.select(sel):
+            node.decompose()
+    root = clone.find(id="tab-top") or clone.find(id="content") or clone.body or clone
+    return root
+
+
+def extract_table_matrix(table: Tag) -> List[List[str]]:
+    rows_out: List[List[str]] = []
+    for tr in table.find_all("tr"):
+        # Skip rows that belong to a nested subtable
+        if tr.find_parent("table") is not table:
+            continue
+        cells = [
+            clean_text(cell)
+            for cell in tr.find_all(["th", "td"], recursive=False)
+        ]
+        if any(cells):
+            rows_out.append(cells)
+    return rows_out
+
+
+def is_section_banner_row(row: List[str]) -> bool:
+    return len(row) == 1 and 2 < len(row[0]) < 80
+
+
+def parse_docket_structured(
+    soup: BeautifulSoup,
+    url: str,
+    case_number: Optional[str] = None,
+) -> Dict[str, Any]:
+    root = get_docket_content_root(soup)
+    title = clean_text(soup.title) if soup.title else "NM Courts Case Detail"
+
+    sections: List[Dict[str, Any]] = []
+    current_section: Dict[str, Any] = {
+        "heading": "Case Summary",
+        "key_values": {},
+        "tables": [],
+        "notes": [],
+    }
+
+    def push_section(new_heading: str) -> None:
+        nonlocal current_section
+        if current_section["key_values"] or current_section["tables"] or current_section["notes"]:
+            sections.append(current_section)
+        current_section = {
+            "heading": new_heading,
+            "key_values": {},
+            "tables": [],
+            "notes": [],
+        }
+
+    # Walk top-level headings, paragraphs, and leaf/content tables in document order
+    visited_tables = set()
+    for el in root.find_all(["h1", "h2", "h3", "h4", "caption", "p", "div", "table"]):
+        if el.name == "table":
+            if id(el) in visited_tables:
+                continue
+            # Skip pure layout wrappers that only contain nested tables
+            if el.find("table") and not el.find_all("tr", recursive=False):
+                continue
+            visited_tables.add(id(el))
+            matrix = extract_table_matrix(el)
+            if not matrix:
+                continue
+
+            # If table starts with a single-cell banner header, start a new section
+            if is_section_banner_row(matrix[0]) and len(matrix) > 1:
+                push_section(matrix[0][0])
+                matrix = matrix[1:]
+
+            # Heuristic: 2-column or 4-column key:value summary grid vs data table
+            if all(len(r) in (2, 4) for r in matrix) and any(
+                r[0].endswith(":") or (len(r) == 4 and r[2].endswith(":")) for r in matrix
+            ):
+                for r in matrix:
+                    k1 = r[0].rstrip(":").strip()
+                    if k1:
+                        current_section["key_values"][k1] = r[1]
+                    if len(r) == 4:
+                        k2 = r[2].rstrip(":").strip()
+                        if k2:
+                            current_section["key_values"][k2] = r[3]
+            elif len(matrix) >= 2:
+                headers = matrix[0]
+                rows_dicts: List[Dict[str, str]] = []
+                for r in matrix[1:]:
+                    if is_section_banner_row(r):
+                        continue
+                    row_obj: Dict[str, str] = {}
+                    for i, val in enumerate(r):
+                        h = headers[i] if i < len(headers) and headers[i] else f"col_{i}"
+                        norm_h = re.sub(r"[^a-z0-9]+", "_", h.lower()).strip("_") or f"col_{i}"
+                        row_obj[norm_h] = val
+                    rows_dicts.append(row_obj)
+                current_section["tables"].append({
+                    "headers": headers,
+                    "rows": rows_dicts,
+                })
+            elif len(matrix) == 1:
+                current_section["notes"].append(" | ".join(matrix[0]))
+
+        elif el.name in ("h1", "h2", "h3", "h4"):
+            if el.find_parent("table"):
+                continue
+            txt = clean_text(el)
+            if txt:
+                push_section(txt)
+
+        elif el.name == "div":
+            classes = " ".join(el.get("class") or []).lower()
+            if any(k in classes for k in ("header", "title", "section")) and not el.find("table"):
+                txt = clean_text(el)
+                if txt and len(txt) < 90:
+                    push_section(txt)
+
+        elif el.name == "p":
+            if el.find_parent("table"):
+                continue
+            txt = clean_text(el)
+            if txt and txt not in current_section["notes"]:
+                current_section["notes"].append(txt)
+
+    if current_section["key_values"] or current_section["tables"] or current_section["notes"]:
+        sections.append(current_section)
+
+    # Infer case number from content if not provided
+    full_text = "\n".join(line for line in (clean_text(s) for s in root.stripped_strings) if line)
+    if not case_number:
+        m = re.search(r"\b[DMTAU]-\d+-[A-Z]{2}-\d+\b", full_text)
+        if m:
+            case_number = m.group(0)
+
+    return {
+        "status": "ok",
+        "case_number": case_number,
+        "title": title,
+        "url": url,
+        "sections": sections,
+        "full_text": full_text,
+    }
+
+
+def escape_md_cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ").strip()
+
+
+def render_docket_markdown(docket: Dict[str, Any]) -> str:
+    lines: List[str] = []
+    heading = docket.get("case_number") or docket.get("title") or "NM Courts Case Detail"
+    lines.append(f"# {heading}")
+    lines.append("")
+    lines.append(f"- **Title:** {docket.get('title', '')}")
+    lines.append(f"- **Source URL:** {docket.get('url', '')}")
+    lines.append("")
+
+    for sec in docket.get("sections", []):
+        lines.append(f"## {sec['heading']}")
+        lines.append("")
+        if sec["key_values"]:
+            lines.append("| Field | Value |")
+            lines.append("| :--- | :--- |")
+            for k, v in sec["key_values"].items():
+                lines.append(f"| **{escape_md_cell(k)}** | {escape_md_cell(v)} |")
+            lines.append("")
+
+        for tbl in sec["tables"]:
+            headers = tbl["headers"]
+            rows = tbl["rows"]
+            if not headers:
+                continue
+            max_cols = max(len(headers), max((len(r) for r in rows), default=0))
+            padded_headers = headers + [f"Col {i}" for i in range(len(headers), max_cols)]
+            lines.append("| " + " | ".join(escape_md_cell(h) for h in padded_headers) + " |")
+            lines.append("| " + " | ".join(":---" for _ in padded_headers) + " |")
+            for r in rows:
+                vals = list(r.values())
+                vals += [""] * (max_cols - len(vals))
+                lines.append("| " + " | ".join(escape_md_cell(v) for v in vals[:max_cols]) + " |")
+            lines.append("")
+
+        for note in sec["notes"]:
+            lines.append(f"> {note}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_docket_clean_html(soup: BeautifulSoup, url: str, case_number: Optional[str]) -> str:
+    root = get_docket_content_root(soup)
+    title = f"NM Courts Docket - {case_number}" if case_number else (clean_text(soup.title) or "NM Courts Docket")
+    return (
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "  <meta charset=\"utf-8\">\n"
+        f"  <title>{title}</title>\n"
+        f"  <style>\n{PRINT_CSS}\n  </style>\n"
+        "</head>\n"
+        "<body>\n"
+        f"  <h1>{title}</h1>\n"
+        f"  <div class=\"meta-bar\">Source: {url}</div>\n"
+        f"  {root.decode_contents()}\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def find_server_print_endpoint(soup: BeautifulSoup, current_url: str) -> Optional[Tuple[str, str, Dict[str, str]]]:
+    """
+    Detect if the docket page exposes a server-side Print/PDF link or form
+    (ignoring pure client-side javascript:window.print() controls).
+    Returns (method, url, payload) or None.
+    """
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        label = (clean_text(a) + " " + (a.get("title") or "") + " " + (a.get("id") or "")).lower()
+        if not any(k in label for k in ("print", "pdf")):
+            continue
+        if not href or href.lower().startswith("javascript:") or href == "#":
+            continue
+        return ("GET", urljoin(current_url, href), {})
+
+    for form in extract_forms(soup, current_url):
+        for f in form["fields"]:
+            if f["tag"] == "input" and f["type"] == "submit":
+                blob = (f.get("value", "") + " " + f.get("name", "")).lower()
+                if any(k in blob for k in ("print", "pdf")):
+                    payload = build_base_payload(form)
+                    payload[f["name"]] = f["value"] or "Print"
+                    return (form["method"], form["action"], payload)
+    return None
+
+
+def convert_html_to_pdf(html_content: str, out_pdf: pathlib.Path) -> Tuple[bool, str]:
+    """
+    Attempt HTML -> PDF conversion using available Termux/Linux engines.
+    Returns (success, backend_used_or_reason).
+    """
+    # 1. Python weasyprint module
+    try:
+        import weasyprint  # type: ignore
+        weasyprint.HTML(string=html_content).write_pdf(str(out_pdf))
+        return True, "python:weasyprint"
+    except Exception:
+        pass
+
+    with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as tmp:
+        tmp.write(html_content)
+        tmp_html = pathlib.Path(tmp.name)
+
+    try:
+        # 2. weasyprint CLI
+        if shutil.which("weasyprint"):
+            res = subprocess.run(["weasyprint", str(tmp_html), str(out_pdf)], capture_output=True, text=True)
+            if res.returncode == 0 and out_pdf.exists():
+                return True, "cli:weasyprint"
+
+        # 3. wkhtmltopdf
+        if shutil.which("wkhtmltopdf"):
+            res = subprocess.run(["wkhtmltopdf", "--quiet", str(tmp_html), str(out_pdf)], capture_output=True, text=True)
+            if res.returncode == 0 and out_pdf.exists():
+                return True, "cli:wkhtmltopdf"
+
+        # 4. Headless Chromium
+        for browser in ("chromium", "chromium-browser", "google-chrome"):
+            if shutil.which(browser):
+                res = subprocess.run(
+                    [browser, "--headless", "--disable-gpu", f"--print-to-pdf={out_pdf}", str(tmp_html)],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and out_pdf.exists():
+                    return True, f"cli:{browser}"
+
+        # 5. pandoc + typst / weasyprint / wkhtmltopdf
+        if shutil.which("pandoc"):
+            for engine in ("weasyprint", "typst", "wkhtmltopdf"):
+                if shutil.which(engine):
+                    res = subprocess.run(
+                        ["pandoc", str(tmp_html), f"--pdf-engine={engine}", "-o", str(out_pdf)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if res.returncode == 0 and out_pdf.exists():
+                        return True, f"pandoc:{engine}"
+    finally:
+        tmp_html.unlink(missing_ok=True)
+
+    return False, (
+        "No local HTML->PDF engine found. Install one in Termux (e.g. 'pip install weasyprint' "
+        "or 'pkg install pandoc typst') or use --format print --open with Android's Print dialog."
+    )
+
+
+def export_docket(
+    session: requests.Session,
+    resp: requests.Response,
+    soup: BeautifulSoup,
+    case_number: Optional[str],
+    fmt: str,
+    output_path: Optional[pathlib.Path] = None,
+    delay: float = 1.0,
+    open_after: bool = False,
+) -> Dict[str, Any]:
+    fmt = fmt.lower()
+    if fmt == "md":
+        fmt = "markdown"
+
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    stem = slugify(case_number or "docket")
+
+    if fmt == "raw-html":
+        content = resp.text
+        if output_path:
+            output_path.write_text(content, encoding="utf-8")
+            if open_after and shutil.which("termux-open"):
+                subprocess.run(["termux-open", str(output_path)], check=False)
+            return {"status": "ok", "format": fmt, "path": str(output_path), "bytes": len(content.encode("utf-8"))}
+        return {"status": "ok", "format": fmt, "content": content}
+
+    if fmt in ("html", "print"):
+        # If server has a dedicated printable HTML view, prefer it
+        server_print = find_server_print_endpoint(soup, resp.url)
+        html_src = resp.text
+        if server_print:
+            method, purl, payload = server_print
+            try:
+                presp = fetch(session, method, purl, delay=delay, data=payload if method == "POST" else None)
+                if "html" in presp.headers.get("Content-Type", "").lower():
+                    soup = BeautifulSoup(presp.text, "html.parser")
+            except Exception as exc:
+                log(f"Server print link fetch skipped ({exc}); using cleaned docket HTML.")
+        clean_html = render_docket_clean_html(soup, resp.url, case_number)
+        target_path = output_path or (EXPORT_DIR / f"{stem}_print.html" if fmt == "print" else None)
+        if target_path:
+            target_path.write_text(clean_html, encoding="utf-8")
+            if open_after and shutil.which("termux-open"):
+                subprocess.run(["termux-open", str(target_path)], check=False)
+            return {"status": "ok", "format": fmt, "path": str(target_path), "bytes": len(clean_html.encode("utf-8"))}
+        return {"status": "ok", "format": fmt, "content": clean_html}
+
+    if fmt == "pdf":
+        target_pdf = output_path or (EXPORT_DIR / f"{stem}.pdf")
+        server_print = find_server_print_endpoint(soup, resp.url)
+        if server_print:
+            method, purl, payload = server_print
+            try:
+                presp = fetch(session, method, purl, delay=delay, data=payload if method == "POST" else None)
+                ctype = presp.headers.get("Content-Type", "").lower()
+                if "application/pdf" in ctype or presp.content.startswith(b"%PDF"):
+                    target_pdf.write_bytes(presp.content)
+                    if open_after and shutil.which("termux-open"):
+                        subprocess.run(["termux-open", str(target_pdf)], check=False)
+                    return {"status": "ok", "format": "pdf", "backend": "server", "path": str(target_pdf), "bytes": len(presp.content)}
+                if "html" in ctype:
+                    soup = BeautifulSoup(presp.text, "html.parser")
+            except Exception as exc:
+                log(f"Server print check failed ({exc}); falling back to local HTML->PDF.")
+
+        clean_html = render_docket_clean_html(soup, resp.url, case_number)
+        ok, info = convert_html_to_pdf(clean_html, target_pdf)
+        if ok:
+            if open_after and shutil.which("termux-open"):
+                subprocess.run(["termux-open", str(target_pdf)], check=False)
+            return {"status": "ok", "format": "pdf", "backend": info, "path": str(target_pdf), "bytes": target_pdf.stat().st_size}
+
+        # Graceful fallback: save print-ready HTML so the user still gets a printable file
+        fallback_html = target_pdf.with_suffix(".print.html")
+        fallback_html.write_text(clean_html, encoding="utf-8")
+        log(info)
+        log(f"Saved print-ready HTML fallback to {fallback_html}")
+        if open_after and shutil.which("termux-open"):
+            subprocess.run(["termux-open", str(fallback_html)], check=False)
+        return {
+            "status": "fallback_print_html",
+            "format": "print",
+            "path": str(fallback_html),
+            "note": info,
+        }
+
+    docket_data = parse_docket_structured(soup, resp.url, case_number=case_number)
+
+    if fmt == "markdown":
+        md = render_docket_markdown(docket_data)
+        if output_path:
+            output_path.write_text(md, encoding="utf-8")
+            if open_after and shutil.which("termux-open"):
+                subprocess.run(["termux-open", str(output_path)], check=False)
+            return {"status": "ok", "format": "markdown", "path": str(output_path), "bytes": len(md.encode("utf-8"))}
+        return {"status": "ok", "format": "markdown", "content": md}
+
+    # Default: structured JSON
+    if output_path:
+        output_path.write_text(json.dumps(docket_data, indent=2), encoding="utf-8")
+        return {"status": "ok", "format": "json", "path": str(output_path)}
+    return docket_data
+
+
+# =============================================================================
+# Interactive TUI / REPL (Termux-native, optional fzf & bat)
+# =============================================================================
+
+def page_text(content: str, language: str = "md") -> None:
+    bat_bin = shutil.which("bat") or shutil.which("batcat")
+    if bat_bin:
+        subprocess.run(
+            [bat_bin, f"--language={language}", "--paging=always", "--style=plain"],
+            input=content,
+            text=True,
+            check=False,
+        )
+        return
+    less_bin = shutil.which("less")
+    if less_bin:
+        subprocess.run([less_bin, "-R"], input=content, text=True, check=False)
+        return
+    print(content)
+
+
+def pick_case_interactive(results: List[Dict[str, Any]], use_fzf: bool = True) -> Optional[int]:
+    if not results:
+        return None
+
+    formatted_lines = []
+    for idx, r in enumerate(results, start=1):
+        line = (
+            f"{idx:>3} | {r.get('case_number', ''):<19} | {r.get('filing_date', ''):<10} | "
+            f"{r.get('court', ''):<24} | {r.get('party_type', ''):<10} | {r.get('case_title', '')}"
+        )
+        formatted_lines.append(line)
+
+    if use_fzf and shutil.which("fzf"):
+        proc = subprocess.run(
+            [
+                "fzf",
+                "--ansi",
+                "--height=80%",
+                "--layout=reverse",
+                "--border",
+                "--prompt=Select Case > ",
+                "--header=ESC/Ctrl-C to go back | Type to filter by case #, court, date, or title",
+            ],
+            input="\n".join(formatted_lines),
+            text=True,
+            stdout=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        try:
+            chosen_idx = int(proc.stdout.strip().split("|", 1)[0].strip()) - 1
+            return chosen_idx
+        except ValueError:
+            return None
+
+    # Pure-stdlib numbered picker fallback
+    print("\n" + "=" * 78)
+    for line in formatted_lines:
+        print(line)
+    print("=" * 78)
+    raw = input("Enter row # to inspect (or [n]ew search, [q]uit): ").strip().lower()
+    if raw in ("q", "quit", ""):
+        return None
+    if raw in ("n", "new"):
+        return -2
+    if raw.isdigit():
+        idx = int(raw) - 1
+        if 0 <= idx < len(results):
+            return idx
+    print("Invalid selection.")
+    return -1
+
+
+def view_docket_interactive(
+    session: requests.Session,
+    record: Dict[str, Any],
+    delay: float,
+) -> str:
+    target = record.get("docket_url") or record.get("case_number")
+    if not target:
+        print("Selected row has no docket_url or case_number.")
+        return "back"
+
+    log(f"Fetching full docket for {record.get('case_number', target)}...")
+    resp, soup, case_num = fetch_docket_page(session, target, delay=delay)
+    docket = parse_docket_structured(soup, resp.url, case_number=case_num)
+    md_text = render_docket_markdown(docket)
+
+    # Show immediately in pager on open
+    page_text(md_text, language="md")
+
+    while True:
+        print(f"\n--- Active Case: {docket.get('case_number') or record.get('case_number')} ({len(docket['sections'])} sections) ---")
+        print("[v] View full docket   [s] Jump to section   [m] Save Markdown")
+        print("[h] Save Raw HTML      [p] Export Print/PDF  [j] Save JSON")
+        print("[b] Back to results    [n] New search        [q] Quit")
+        choice = input("Action > ").strip().lower()
+
+        if choice == "v":
+            page_text(md_text, language="md")
+        elif choice == "s":
+            for i, sec in enumerate(docket["sections"], start=1):
+                print(f"  {i}. {sec['heading']} (kv:{len(sec['key_values'])}, tables:{len(sec['tables'])})")
+            s_raw = input("Section # > ").strip()
+            if s_raw.isdigit():
+                s_idx = int(s_raw) - 1
+                if 0 <= s_idx < len(docket["sections"]):
+                    sub_docket = {**docket, "sections": [docket["sections"][s_idx]]}
+                    page_text(render_docket_markdown(sub_docket), language="md")
+        elif choice == "m":
+            out = EXPORT_DIR / f"{slugify(docket.get('case_number') or 'docket')}.md"
+            res = export_docket(session, resp, soup, case_num, "markdown", output_path=out, delay=delay)
+            print(f"Saved Markdown -> {res['path']}")
+        elif choice == "h":
+            out = EXPORT_DIR / f"{slugify(docket.get('case_number') or 'docket')}.raw.html"
+            res = export_docket(session, resp, soup, case_num, "raw-html", output_path=out, delay=delay)
+            print(f"Saved Raw HTML -> {res['path']}")
+        elif choice == "j":
+            out = EXPORT_DIR / f"{slugify(docket.get('case_number') or 'docket')}.json"
+            res = export_docket(session, resp, soup, case_num, "json", output_path=out, delay=delay)
+            print(f"Saved JSON -> {res['path']}")
+        elif choice == "p":
+            open_ans = input("Open in Android viewer via termux-open after export? [y/N] > ").strip().lower() == "y"
+            res = export_docket(session, resp, soup, case_num, "pdf", delay=delay, open_after=open_ans)
+            print(f"Export result ({res['status']}): {res.get('path')}")
+        elif choice == "b":
+            return "back"
+        elif choice == "n":
+            return "new"
+        elif choice == "q":
+            return "quit"
+
+
+def cmd_interactive(args: argparse.Namespace) -> int:
+    session = build_session(reset_cookies=args.reset_session)
+    use_fzf = not args.no_fzf
+    preset = bool(args.case or args.party or args.last)
+
+    while True:
+        if preset:
+            q_case = args.case
+            q_party = args.party
+            q_last = args.last
+            q_first = args.first
+            q_county = args.county
+            q_category = args.category
+            preset = False
+        else:
+            print("\n=== New Mexico Courts Interactive Search ===")
+            mode = input("Search by [1] Name, [2] Case Number, or [q] Quit [1]: ").strip().lower() or "1"
+            if mode == "q":
+                return 0
+            q_case = q_party = q_last = q_county = q_category = None
+            q_first = ""
+            if mode == "2":
+                q_case = input("Case Number (e.g. D-202-CR-202500655): ").strip()
+                if not q_case:
+                    continue
+            else:
+                q_last = input("Last Name: ").strip()
+                if not q_last:
+                    continue
+                q_first = input("First Name (optional): ").strip()
+                c_in = input("County [all/bernalillo/valencia/sandoval/san-miguel] (all): ").strip().lower()
+                q_county = c_in if c_in in COUNTY_MATCHERS else None
+                cat_in = input("Category [CR/CV/DV/TR or blank for all]: ").strip().upper()
+                q_category = cat_in or None
+
+        try:
+            data, _ = execute_search(
+                session,
+                party=q_party,
+                last=q_last,
+                first=q_first,
+                case=q_case,
+                county=q_county,
+                category=q_category,
+                limit=50,
+                pages=args.pages,
+                delay=args.delay,
+            )
+        except Exception as exc:
+            log(f"Search failed: {exc}")
+            continue
+
+        results = data["results"]
+        print(f"\nFound {len(results)} matching case(s) (unfiltered: {data['unfiltered_count']}).")
+        if not results:
+            continue
+
+        while True:
+            idx = pick_case_interactive(results, use_fzf=use_fzf)
+            if idx is None:
+                again = input("Run a new search? [Y/n] > ").strip().lower()
+                if again == "n":
+                    return 0
+                break
+            if idx == -2:
+                break
+            if idx < 0:
+                continue
+
+            action = view_docket_interactive(session, results[idx], delay=args.delay)
+            if action == "quit":
+                return 0
+            if action == "new":
+                break
+
+
+# =============================================================================
+# CLI Subcommands
+# =============================================================================
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    session = build_session(reset_cookies=args.reset_session)
+    resp = fetch(session, "GET", BASE_URL, delay=0)
+    resp, soup = accept_disclaimer_if_needed(session, resp, delay=args.delay)
+
+    tab_map = {"name": "Name Search", "case": "Case Number Search", "dwi": "DWI Search"}
+    if args.tab != "name":
+        resp, soup = navigate_tab(session, resp, soup, tab_map[args.tab], delay=args.delay)
+
+    report = {
+        "tab": args.tab,
+        "url": resp.url,
+        "title": clean_text(soup.title) if soup.title else "",
+        "forms": extract_forms(soup, resp.url),
+        "links": extract_nav_links(soup, resp.url),
+    }
+    PROBE_FILE.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    log(f"Probe saved to {PROBE_FILE}")
+    print(json.dumps({
+        "probe_file": str(PROBE_FILE),
+        "tab": args.tab,
+        "title": report["title"],
+        "form_ids": [f["id"] for f in report["forms"]],
+    }, indent=2))
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    session = build_session(reset_cookies=args.reset_session)
+    data, _ = execute_search(
+        session,
+        party=args.party,
+        last=args.last,
+        first=args.first,
+        middle=args.middle,
+        dob=args.dob,
+        year_dob=args.year_dob,
+        dl=args.dl,
+        dl_state=args.dl_state,
+        case=args.case,
+        court_type=args.court_type,
+        category=args.category,
+        county=args.county,
+        limit=args.limit,
+        pages=args.pages,
+        delay=args.delay,
+        debug_html=args.debug_html,
+    )
+
+    if args.fetch_dockets and data["results"]:
+        out_dir = pathlib.Path(args.out_dir) if args.out_dir else EXPORT_DIR
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ext_map = {"json": ".json", "markdown": ".md", "md": ".md", "html": ".html", "raw-html": ".raw.html", "print": ".print.html", "pdf": ".pdf"}
+        ext = ext_map[args.docket_format]
+        exported = []
+        for r in data["results"]:
+            target = r.get("docket_url") or r.get("case_number")
+            if not target:
+                continue
+            d_resp, d_soup, cnum = fetch_docket_page(session, target, delay=args.delay)
+            out_file = out_dir / f"{slugify(cnum or r.get('case_number', 'docket'))}{ext}"
+            meta = export_docket(session, d_resp, d_soup, cnum, args.docket_format, output_path=out_file, delay=args.delay)
+            r["exported_file"] = meta.get("path")
+            exported.append(meta)
+        data["docket_exports"] = exported
+
+    print(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_docket(args: argparse.Namespace) -> int:
+    session = build_session(reset_cookies=args.reset_session)
+    resp, soup, case_num = fetch_docket_page(session, args.target, delay=args.delay, debug_html=args.debug_html)
+    out_path = pathlib.Path(args.output) if args.output else None
+    result = export_docket(
+        session,
+        resp,
+        soup,
+        case_num,
+        fmt=args.format,
+        output_path=out_path,
+        delay=args.delay,
+        open_after=args.open,
+    )
+
+    if "content" in result and not out_path:
+        sys.stdout.write(result["content"])
+    else:
+        print(json.dumps(result, indent=2))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="nmcourts",
+        description="Termux-native CLI & interactive TUI for New Mexico Courts Case Lookup.",
+    )
+    parser.add_argument("--delay", type=float, default=1.0, help="Polite delay (sec) between requests.")
+    parser.add_argument("--reset-session", action="store_true", help="Ignore cached JSESSIONID cookies.")
+    parser.add_argument(
+        "--debug-html",
+        action="store_true",
+        help="Save raw HTML response to ~/.cache/nmcourts/last_response.html.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_probe = sub.add_parser("probe", help="Inspect live Tapestry forms for a specific tab.")
+    p_probe.add_argument("--tab", choices=["name", "case", "dwi"], default="name")
+    p_probe.set_defaults(func=cmd_probe)
+
+    p_search = sub.add_parser("search", help="Search NM Courts by party name or case number.")
+    p_search.add_argument("--party", help="Raw party name ('LAST FIRST MIDDLE', max 35 chars).")
+    p_search.add_argument("--last", help="Party last name.")
+    p_search.add_argument("--first", default="", help="Party first name.")
+    p_search.add_argument("--middle", default="", help="Party middle name/initial.")
+    p_search.add_argument("--dob", help="Exact DOB (MM/DD/YYYY).")
+    p_search.add_argument("--year-dob", help="4-digit birth year (YYYY).")
+    p_search.add_argument("--dl", help="Driver's license number.")
+    p_search.add_argument("--dl-state", help="2-letter DL state code (e.g., NM).")
+    p_search.add_argument("--case", help="Exact NM case number (switches to Case Number Search tab).")
+    p_search.add_argument("--court-type", choices=["D", "M", "T", "U"], help="D=District, M=Magistrate, T=Metro, U=Municipal.")
+    p_search.add_argument("--category", help="2-char case category (e.g., CR, CV, DM, PB, TR).")
+    p_search.add_argument("--county", choices=["bernalillo", "valencia", "sandoval", "san-miguel"], help="Client-side county filter.")
+    p_search.add_argument("--limit", type=int, choices=[10, 20, 30, 40, 50], help="Results per page (default 20, or 50 with --county).")
+    p_search.add_argument("--pages", type=int, default=1, help="Max pagination pages to fetch.")
+    p_search.add_argument("--fetch-dockets", action="store_true", help="Batch-fetch every matched docket_url to --out-dir.")
+    p_search.add_argument("--docket-format", choices=["json", "markdown", "md", "html", "raw-html", "print", "pdf"], default="markdown")
+    p_search.add_argument("--out-dir", help="Output directory for --fetch-dockets (default ~/.cache/nmcourts/exports).")
+    p_search.set_defaults(func=cmd_search)
+
+    p_docket = sub.add_parser("docket", help="Retrieve full content from a docket_url or bare case number.")
+    p_docket.add_argument("target", help="Full docket_url from search results OR bare case number (e.g. D-202-CR-202500655).")
+    p_docket.add_argument(
+        "-f", "--format",
+        choices=["json", "markdown", "md", "html", "raw-html", "print", "pdf"],
+        default="markdown",
+        help="Output format (default: markdown).",
+    )
+    p_docket.add_argument("-o", "--output", help="Write output to file path instead of stdout.")
+    p_docket.add_argument("--open", action="store_true", help="Open saved file via termux-open (Android viewer / Print dialog).")
+    p_docket.set_defaults(func=cmd_docket)
+
+    p_tui = sub.add_parser("tui", aliases=["interactive", "i"], help="Interactive search, fuzzy picker, and docket viewer.")
+    p_tui.add_argument("--party", help="Optional pre-filled party name.")
+    p_tui.add_argument("--last", help="Optional pre-filled last name.")
+    p_tui.add_argument("--first", default="", help="Optional pre-filled first name.")
+    p_tui.add_argument("--case", help="Optional pre-filled case number.")
+    p_tui.add_argument("--county", choices=["bernalillo", "valencia", "sandoval", "san-miguel"])
+    p_tui.add_argument("--category", help="Optional 2-char case category.")
+    p_tui.add_argument("--pages", type=int, default=1, help="Max search pages to load.")
+    p_tui.add_argument("--no-fzf", action="store_true", help="Use numbered menu instead of fzf.")
+    p_tui.set_defaults(func=cmd_interactive)
+
+    args = parser.parse_args()
+    if args.command == "search" and not (args.case or args.party or args.last):
+        parser.error("search requires --party, --last, or --case")
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
