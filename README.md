@@ -164,7 +164,8 @@ Inside the active case viewer:
 
 | Key | Action |
 | :--- | :--- |
-| `v` | Re-open full docket Markdown in pager (`bat` / `less`) |
+| `v` | Re-open full docket Markdown in active pager |
+| `w` | Switch active pager (`bat`, `glow`, `frogmouth`, `mdcat`, `less`, `more`, custom) & ANSI mode |
 | `s` | Jump to a specific section (`fzf` or numbered list) |
 | `/` | Keyword search across all docket sections, tables, and notes |
 | `m` / `h` / `j` / `c` | Save Markdown, Raw HTML, JSON, or Clean HTML to `~/.cache/nmcourts/exports/` |
@@ -173,6 +174,30 @@ Inside the active case viewer:
 | `y` / `o` | Copy case # or URL to clipboard / Open source URL in browser |
 | `r` | Refresh docket from portal (bypass session cache) |
 | `b` / `n` / `q` | Back to results / New search / Quit |
+
+#### Pagers, ANSI Color & Environment Variables
+
+`nmcourts` supports `bat`/`batcat`, `glow`, `frogmouth`, `mdcat`, `less`, `most`, `more`, `plain`, or any custom command (including a `{file}` placeholder for file-based viewers).
+
+```bash
+# View with glow or frogmouth (uses a temp .md file automatically)
+nmcourts tui --pager glow
+NMCOURTS_PAGER=frogmouth nmcourts docket "D-202-CR-202500655" -i
+
+# Keep bat syntax coloring while piping to less -R
+nmcourts tui --pager less --keep-ansi
+
+# Strip ANSI color sequences for plain pagers (e.g. more, busybox less)
+NMCOURTS_PAGER=more NMCOURTS_STRIP_ANSI=1 nmcourts tui
+nmcourts docket "D-202-CR-202500655" -i --pager less --strip-ansi
+
+# Use bat's native BAT_PAGER integration
+BAT_PAGER="less -SRFX" nmcourts tui --pager bat
+```
+
+**Pager precedence:** `--pager` (or in-session `[w]` / hub `[6]`) → `NMCOURTS_PAGER` → `PAGER` → auto-detect (`bat` → `batcat` → `glow` → `less` → `more`).
+
+**ANSI mode precedence:** `--strip-ansi` / `--keep-ansi` → `NMCOURTS_STRIP_ANSI` (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`) → `NO_COLOR` → `auto`. In `auto` mode, `bat` and native Markdown pagers (`glow`, `frogmouth`, `mdcat`) render normally and `less` gets `-R`. In `keep` mode, non-Markdown pagers (`less`, `most`, custom) receive `bat --color=always` output when `bat` is installed.
 
 ---
 

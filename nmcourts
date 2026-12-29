@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1188,21 +1189,316 @@ def open_external(target: str, is_url: bool = False) -> Tuple[bool, str]:
     return False, "No external opener found (on Termux: pkg install termux-tools)."
 
 
-def page_text(content: str, language: str = "md") -> None:
+ANSI_ESCAPE_RE = re.compile(r"\x1B(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+
+KNOWN_PAGERS = ("bat", "batcat", "glow", "frogmouth", "mdcat", "less", "most", "more")
+NATIVE_MD_PAGERS = {"glow", "frogmouth", "mdcat"}
+FILE_BASED_PAGERS = {"frogmouth", "glow"}
+
+PAGER_CONFIG: Dict[str, Any] = {
+    "pager": None,        # Explicit CLI or in-session override
+    "ansi_mode": "auto",  # "auto" | "keep" | "strip"
+}
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI CSI/OSC/escape sequences from text."""
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def resolve_ansi_mode(explicit_strip: bool = False, explicit_keep: bool = False) -> str:
+    if explicit_strip:
+        return "strip"
+    if explicit_keep:
+        return "keep"
+    env_strip = os.environ.get("NMCOURTS_STRIP_ANSI", "").strip().lower()
+    if env_strip in ("1", "true", "yes", "on"):
+        return "strip"
+    if env_strip in ("0", "false", "no", "off"):
+        return "keep"
+    if os.environ.get("NO_COLOR"):
+        return "strip"
+    return "auto"
+
+
+def configure_pager(
+    pager: Optional[str] = None,
+    strip_ansi_flag: bool = False,
+    keep_ansi_flag: bool = False,
+) -> None:
+    if pager is not None:
+        PAGER_CONFIG["pager"] = pager.strip() or None
+    PAGER_CONFIG["ansi_mode"] = resolve_ansi_mode(
+        explicit_strip=strip_ansi_flag,
+        explicit_keep=keep_ansi_flag,
+    )
+
+
+def detect_available_pagers() -> List[Tuple[str, str]]:
+    found: List[Tuple[str, str]] = []
+    for name in KNOWN_PAGERS:
+        path = shutil.which(name)
+        if path:
+            found.append((name, path))
+    return found
+
+
+def resolve_pager_command(pager_override: Optional[str] = None) -> Tuple[Optional[str], str]:
+    """
+    Resolve pager command using precedence:
+      1. explicit pager_override
+      2. session/CLI PAGER_CONFIG["pager"] (--pager / interactive switch)
+      3. NMCOURTS_PAGER env var
+      4. PAGER env var
+      5. auto-detected fallback: bat -> batcat -> glow -> less -> more
+    Returns (command_string_or_None, source_label).
+    """
+    if pager_override is not None and pager_override.strip():
+        return pager_override.strip(), "override"
+    if PAGER_CONFIG.get("pager"):
+        return str(PAGER_CONFIG["pager"]).strip(), "cli/session"
+    env_nm = os.environ.get("NMCOURTS_PAGER", "").strip()
+    if env_nm:
+        return env_nm, "NMCOURTS_PAGER"
+    env_pager = os.environ.get("PAGER", "").strip()
+    if env_pager:
+        return env_pager, "PAGER"
+    for name in ("bat", "batcat", "glow", "less", "more"):
+        if shutil.which(name):
+            return name, "auto"
+    return None, "none"
+
+
+def colorize_with_bat(content: str, language: str = "md") -> Optional[str]:
     bat_bin = shutil.which("bat") or shutil.which("batcat")
-    if bat_bin:
-        subprocess.run(
-            [bat_bin, f"--language={language}", "--paging=always", "--style=plain"],
-            input=content,
-            text=True,
-            check=False,
-        )
+    if not bat_bin:
+        return None
+    proc = subprocess.run(
+        [bat_bin, f"--language={language}", "--style=plain", "--paging=never", "--color=always"],
+        input=content,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return proc.stdout
+    return None
+
+
+def _split_pager_cmd(raw_cmd: str) -> List[str]:
+    try:
+        tokens = shlex.split(raw_cmd)
+    except ValueError:
+        tokens = raw_cmd.split()
+    return tokens
+
+
+def _pager_base_name(tokens: List[str]) -> str:
+    return pathlib.Path(tokens[0]).name.lower() if tokens else ""
+
+
+def build_pager_invocation(
+    raw_cmd: str,
+    language: str = "md",
+    ansi_mode: str = "auto",
+    tmp_path: Optional[str] = None,
+) -> Tuple[List[str], bool, str]:
+    """
+    Prepare argv for a pager command.
+    Returns (argv, uses_tempfile, base_name).
+    """
+    tokens = _split_pager_cmd(raw_cmd)
+    if not tokens:
+        return [], False, ""
+    base = _pager_base_name(tokens)
+    has_file_placeholder = any("{file}" in tok for tok in tokens)
+
+    if has_file_placeholder:
+        if tmp_path is not None:
+            tokens = [tok.replace("{file}", tmp_path) for tok in tokens]
+        return tokens, True, base
+
+    if base in ("bat", "batcat"):
+        if not any(t.startswith("--language") or t == "-l" for t in tokens[1:]):
+            tokens.append(f"--language={language}")
+        if not any(t.startswith("--paging") for t in tokens[1:]):
+            tokens.append("--paging=always")
+        if not any(t.startswith("--style") for t in tokens[1:]):
+            tokens.append("--style=plain")
+        if ansi_mode == "strip" and not any(t.startswith("--color") for t in tokens[1:]):
+            tokens.append("--color=never")
+        elif ansi_mode == "keep" and not any(t.startswith("--color") for t in tokens[1:]):
+            tokens.append("--color=always")
+        return tokens, False, base
+
+    if base == "glow":
+        if not any(t in ("-p", "--pager") for t in tokens[1:]):
+            tokens.append("-p")
+        if tmp_path is not None:
+            tokens.append(tmp_path)
+        return tokens, True, base
+
+    if base == "frogmouth":
+        if tmp_path is not None:
+            tokens.append(tmp_path)
+        return tokens, True, base
+
+    if base == "mdcat":
+        if not any(t in ("-p", "--paginate") for t in tokens[1:]):
+            tokens.append("-p")
+        return tokens, False, base
+
+    if base == "less":
+        if ansi_mode != "strip" and not any(
+            t in ("-R", "-r", "--RAW-CONTROL-CHARS", "--raw-control-chars")
+            or (t.startswith("-") and not t.startswith("--") and ("R" in t[1:] or "r" in t[1:]))
+            for t in tokens[1:]
+        ):
+            tokens.append("-R")
+        return tokens, False, base
+
+    return tokens, False, base
+
+
+def _lang_to_ext(language: str) -> str:
+    return {
+        "md": ".md",
+        "markdown": ".md",
+        "json": ".json",
+        "html": ".html",
+        "text": ".txt",
+    }.get(language.lower(), ".txt")
+
+
+def page_text(
+    content: str,
+    language: str = "md",
+    pager: Optional[str] = None,
+    ansi_mode: Optional[str] = None,
+) -> None:
+    resolved_cmd, _ = resolve_pager_command(pager_override=pager)
+    eff_ansi = ansi_mode if ansi_mode in ("auto", "keep", "strip") else str(PAGER_CONFIG.get("ansi_mode") or "auto")
+
+    if not resolved_cmd or resolved_cmd.lower() in ("plain", "cat", "none"):
+        out = strip_ansi(content) if eff_ansi == "strip" else content
+        ui_print(out)
         return
-    less_bin = shutil.which("less")
-    if less_bin:
-        subprocess.run([less_bin, "-R"], input=content, text=True, check=False)
+
+    preview_tokens, _, base = build_pager_invocation(resolved_cmd, language=language, ansi_mode=eff_ansi)
+    if not preview_tokens:
+        out = strip_ansi(content) if eff_ansi == "strip" else content
+        ui_print(out)
         return
-    ui_print(content)
+
+    # Verify executable exists before spawning
+    if not shutil.which(preview_tokens[0]) and not pathlib.Path(preview_tokens[0]).exists():
+        log(f"Pager '{preview_tokens[0]}' not found; falling back to direct output.")
+        out = strip_ansi(content) if eff_ansi == "strip" else content
+        ui_print(out)
+        return
+
+    # Handle ANSI keep/strip (including optional bat syntax colorization piped to other pagers)
+    payload = content
+    if base not in ("bat", "batcat"):
+        if eff_ansi == "strip":
+            payload = strip_ansi(content)
+        elif eff_ansi == "keep" and base not in NATIVE_MD_PAGERS:
+            colored = colorize_with_bat(content, language=language)
+            if colored is not None:
+                payload = colored
+
+    needs_tempfile = base in FILE_BASED_PAGERS or any("{file}" in t for t in _split_pager_cmd(resolved_cmd))
+    env = os.environ.copy()
+
+    if needs_tempfile:
+        tmp_path: Optional[pathlib.Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                suffix=_lang_to_ext(language),
+                delete=False,
+                encoding="utf-8",
+            ) as tmp:
+                tmp.write(payload)
+                tmp_path = pathlib.Path(tmp.name)
+            argv, _, _ = build_pager_invocation(
+                resolved_cmd,
+                language=language,
+                ansi_mode=eff_ansi,
+                tmp_path=str(tmp_path),
+            )
+            subprocess.run(argv, env=env, check=False)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return
+
+    argv, _, _ = build_pager_invocation(resolved_cmd, language=language, ansi_mode=eff_ansi)
+    # Preserve BAT_PAGER natively when invoking bat/batcat
+    subprocess.run(argv, input=payload, text=True, env=env, check=False)
+
+
+def describe_active_pager() -> str:
+    cmd, src = resolve_pager_command()
+    ansi = PAGER_CONFIG.get("ansi_mode", "auto")
+    label = cmd or "direct output"
+    return f"{label} ({src}, ansi:{ansi})"
+
+
+def configure_pager_interactive() -> None:
+    """Allow switching active pager and ANSI strip/keep mode for the session."""
+    available = detect_available_pagers()
+    current_cmd, current_src = resolve_pager_command()
+    current_ansi = PAGER_CONFIG.get("ansi_mode", "auto")
+
+    ui_print("\n" + style("Pager Settings:", "bold"))
+    ui_print(f"  Active pager : {current_cmd or 'direct output'} [{current_src}]")
+    ui_print(f"  ANSI mode    : {current_ansi} (keep = bat color for other pagers, strip = plain)")
+    if os.environ.get("NMCOURTS_PAGER"):
+        ui_print(style(f"  Env NMCOURTS_PAGER={os.environ['NMCOURTS_PAGER']}", "dim"))
+    if os.environ.get("BAT_PAGER"):
+        ui_print(style(f"  Env BAT_PAGER={os.environ['BAT_PAGER']}", "dim"))
+    if os.environ.get("PAGER"):
+        ui_print(style(f"  Env PAGER={os.environ['PAGER']}", "dim"))
+
+    ui_print("\n" + style("Choose pager:", "bold"))
+    options: List[Tuple[str, Optional[str]]] = []
+    for name, _ in available:
+        options.append((name, name))
+    options.append(("plain (direct print, no pager)", "plain"))
+    options.append(("reset to env / auto-detect", None))
+
+    for i, (label, _) in enumerate(options, start=1):
+        ui_print(f"  {i:>2}. {label}")
+    ui_print("   c. Custom pager command (e.g. 'less -SRFX' or 'glow -p -s dark' or 'viewer {file}')")
+    ui_print("   a. Cycle ANSI mode (auto -> keep -> strip)")
+
+    try:
+        raw = prompt("Selection (blank to cancel)").lower()
+    except _PromptAbort:
+        return
+    if not raw:
+        return
+    if raw == "a":
+        cycle = {"auto": "keep", "keep": "strip", "strip": "auto"}
+        PAGER_CONFIG["ansi_mode"] = cycle.get(current_ansi, "auto")
+        ui_print(style(f"ANSI mode set to: {PAGER_CONFIG['ansi_mode']}", "green"))
+        return
+    if raw == "c":
+        try:
+            custom = prompt("Custom pager command")
+        except _PromptAbort:
+            return
+        if custom:
+            PAGER_CONFIG["pager"] = custom
+            ui_print(style(f"Active pager set to: {custom}", "green"))
+        return
+    if raw.isdigit():
+        idx = int(raw) - 1
+        if 0 <= idx < len(options):
+            label, val = options[idx]
+            PAGER_CONFIG["pager"] = val
+            ui_print(style(f"Active pager set to: {label}", "green"))
 
 
 def format_case_row(idx: int, r: Dict[str, Any], width: int, bookmarked: bool = False) -> str:
@@ -1598,13 +1894,13 @@ def view_docket_interactive(
         ui_print(style(f"Active Case: {cnum}", "cyan", "bold") + star + cache_tag)
         if record.get("case_title"):
             ui_print(f"  {truncate(record['case_title'], max(30, width - 4))}")
-        ui_print(style(f"  {len(docket['sections'])} section(s) · {total_tables} table(s)", "dim"))
+        ui_print(style(f"  {len(docket['sections'])} section(s) · {total_tables} table(s) · pager: {describe_active_pager()}", "dim"))
         ui_print(style(sep, "dim"))
         ui_print("  [v] View full docket   [s] Jump to section   [/] Search in docket")
         ui_print("  [m] Save Markdown      [h] Save Raw HTML     [j] Save JSON")
         ui_print("  [c] Save Clean HTML    [p] Export Print/PDF  [e] Export (custom path)")
         ui_print("  [k] Toggle bookmark    [y] Copy case # / URL [o] Open in browser")
-        ui_print("  [r] Refresh docket     [b] Back to results   [n] New search   [q] Quit")
+        ui_print("  [w] Pager / ANSI mode  [r] Refresh docket    [b] Back  [n] New  [q] Quit")
         try:
             choice = prompt("Action").lower()
         except _PromptAbort:
@@ -1702,6 +1998,10 @@ def view_docket_interactive(
                 ui_print(style("Docket refreshed.", "green"))
             except Exception as exc:
                 log(f"Refresh failed: {exc}")
+        elif choice == "w":
+            configure_pager_interactive()
+            if confirm("View docket now with updated pager?", default_yes=False):
+                page_text(md_text, language="md")
         elif choice == "b":
             return "back"
         elif choice == "n":
@@ -1873,10 +2173,9 @@ def _print_tui_banner(use_fzf: bool) -> None:
     tools = []
     if use_fzf and shutil.which("fzf"):
         tools.append("fzf")
-    if shutil.which("bat") or shutil.which("batcat"):
-        tools.append("bat")
-    elif shutil.which("less"):
-        tools.append("less")
+    pagers = [name for name, _ in detect_available_pagers()]
+    if pagers:
+        tools.append("pagers:" + "/".join(pagers[:4]))
     if shutil.which("termux-open"):
         tools.append("termux-open")
     tool_str = ", ".join(tools) if tools else "stdlib only"
@@ -1884,6 +2183,7 @@ def _print_tui_banner(use_fzf: bool) -> None:
     hist_cnt = len(load_search_history())
     ui_print("\n" + style("=== New Mexico Courts Interactive TUI ===", "cyan", "bold"))
     ui_print(style(f"  Tools: {tool_str}  |  Bookmarks: {bm_cnt}  |  History: {hist_cnt}", "dim"))
+    ui_print(style(f"  Pager: {describe_active_pager()}", "dim"))
 
 
 def _prompt_name_search() -> Optional[Dict[str, Any]]:
@@ -2059,7 +2359,7 @@ def cmd_interactive(args: argparse.Namespace) -> int:
         else:
             _print_tui_banner(use_fzf)
             ui_print("  [1] Name Search    [2] Case Number   [3] Recent Searches")
-            ui_print("  [4] Bookmarks      [5] Saved Exports [q] Quit")
+            ui_print("  [4] Bookmarks      [5] Saved Exports [6] Pager Settings  [q] Quit")
             try:
                 mode = prompt("Mode", default="1").lower()
             except _PromptAbort:
@@ -2086,6 +2386,9 @@ def cmd_interactive(args: argparse.Namespace) -> int:
                 continue
             elif mode == "5":
                 _browse_local_exports_interactive()
+                continue
+            elif mode == "6":
+                configure_pager_interactive()
                 continue
             else:
                 try:
@@ -2260,6 +2563,25 @@ def main() -> int:
         action="store_true",
         help="Save raw HTML response to ~/.cache/nmcourts/last_response.html.",
     )
+    parser.add_argument(
+        "--pager",
+        default=None,
+        help=(
+            "Pager command for interactive viewing (e.g., bat, glow, frogmouth, mdcat, less, more, plain, "
+            "or a custom command; supports {file}). Overrides NMCOURTS_PAGER and PAGER."
+        ),
+    )
+    ansi_group = parser.add_mutually_exclusive_group()
+    ansi_group.add_argument(
+        "--strip-ansi",
+        action="store_true",
+        help="Strip ANSI escape/color codes before sending text to pager (or override NMCOURTS_STRIP_ANSI).",
+    )
+    ansi_group.add_argument(
+        "--keep-ansi",
+        action="store_true",
+        help="Keep ANSI colors (and colorize via bat when piping to other ANSI-capable pagers like less -R).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_probe = sub.add_parser("probe", help="Inspect live Tapestry forms for a specific tab.")
@@ -2298,6 +2620,10 @@ def main() -> int:
     p_docket.add_argument("--open", action="store_true", help="Open saved file via termux-open (Android viewer / Print dialog).")
     p_docket.add_argument("-i", "--interactive", action="store_true", help="Open directly in the interactive docket viewer.")
     p_docket.add_argument("--no-fzf", action="store_true", help="Use numbered menu instead of fzf in interactive mode.")
+    p_docket.add_argument("--pager", default=argparse.SUPPRESS, help="Pager command for interactive viewing.")
+    d_ansi = p_docket.add_mutually_exclusive_group()
+    d_ansi.add_argument("--strip-ansi", action="store_true", default=argparse.SUPPRESS, help="Strip ANSI escape codes for pager.")
+    d_ansi.add_argument("--keep-ansi", action="store_true", default=argparse.SUPPRESS, help="Keep ANSI colors (colorize via bat for other pagers).")
     p_docket.set_defaults(func=cmd_docket)
 
     p_tui = sub.add_parser("tui", aliases=["interactive", "i"], help="Interactive search, fuzzy picker, and docket viewer.")
@@ -2316,9 +2642,18 @@ def main() -> int:
     p_tui.add_argument("--limit", type=int, choices=[10, 20, 30, 40, 50], help="Results per page (default 50).")
     p_tui.add_argument("--pages", type=int, default=1, help="Max search pages to load.")
     p_tui.add_argument("--no-fzf", action="store_true", help="Use numbered menu instead of fzf.")
+    p_tui.add_argument("--pager", default=argparse.SUPPRESS, help="Pager command for interactive viewing.")
+    t_ansi = p_tui.add_mutually_exclusive_group()
+    t_ansi.add_argument("--strip-ansi", action="store_true", default=argparse.SUPPRESS, help="Strip ANSI escape codes for pager.")
+    t_ansi.add_argument("--keep-ansi", action="store_true", default=argparse.SUPPRESS, help="Keep ANSI colors (colorize via bat for other pagers).")
     p_tui.set_defaults(func=cmd_interactive)
 
     args = parser.parse_args()
+    configure_pager(
+        pager=getattr(args, "pager", None),
+        strip_ansi_flag=getattr(args, "strip_ansi", False),
+        keep_ansi_flag=getattr(args, "keep_ansi", False),
+    )
     if args.command == "search" and not (args.case or args.party or args.last):
         parser.error("search requires --party, --last, or --case")
     return args.func(args)
